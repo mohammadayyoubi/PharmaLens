@@ -1,17 +1,17 @@
-"""Offline tests for how update_moph_dataset.py finds the newest MOPH sheet,
-for how build_medicine_dataset.py reads the MOPH drug index (LNDI) and copes
-when it cannot, and for the change report each rebuild prints.
+"""Offline tests for how build_medicine_dataset.py reads the MOPH drug index
+page and builds the list from it, and for what update_moph_dataset.py
+publishes and reports.
 
   python tools/test_update_moph_dataset.py
 
-MOPH names its files by hand; every case below is a naming it has used or
-plausibly could. The workflow runs these before each update.
+The workflow runs these before each update. Add a case whenever MOPH
+surprises us.
 """
 
 import contextlib
 import csv
-import datetime
 import io
+import json
 import os
 import sys
 import tempfile
@@ -22,224 +22,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_medicine_dataset as builder  # noqa: E402
 import update_moph_dataset as updater  # noqa: E402
 
-TODAY = datetime.date(2026, 12, 20)
-BASE = "/userfiles/files/HealthCareSystem/Pharmaceuticals/DrugsPublicPriceList"
-UTC = datetime.timezone.utc
 
-
-def link(path, text="Drugs Public Price List"):
-    return f'<li><a href="{BASE}/{path}" target="_blank">{text}</a> according to decision no. 119/1 issued on 30/01/2020</li>\n'
-
-
-def heading(date):
-    return f'<div class="panel_heading">Drugs Prices According to the Exchange Rate Issued on {date}</div>\n'
-
-
-OCTOBER = (
-    heading("5/10/2026")
-    + link("5-10-2026/WebMarketed20261005-19-10-2026.xls")
-    + link("5-10-2026/web%20primary%20registered%20drugs%20-%2020261005.xlsx",
-           "List of drugs according to decision 1489/1 dated 17/12/2021 (primary registration)")
-    + link("5-10-2026/WebMarketed20261005.xls")
-    + link("5-10-2026/WebNonMarketed20261005.xls", "Non Marketed Drugs Public Price List")
-)
-
-
-def find(page, uploads=None):
-    """find_sheet with HEAD answered from `uploads` ({file name: datetime})."""
-    uploads = uploads or {}
-    asked = []
-
-    def head(url):
-        asked.append(url)
-        for name, modified in uploads.items():
-            if url.endswith(name):
-                return {"last_modified": modified, "size": 3_000_000}
-        return {}
-
-    sheet = updater.find_sheet(page, head=head, today=TODAY)
-    sheet["asked"] = asked
-    return sheet
-
-
-class FindSheetTest(unittest.TestCase):
-    def test_revised_sheet_beats_the_original(self):
-        sheet = find(OCTOBER)
-        self.assertEqual(sheet["file"], "WebMarketed20261005-19-10-2026.xls")
-        self.assertEqual(sheet["list_date"], "2026-10-05")
-        self.assertEqual(sheet["published"], "2026-10-19")
-
-    def test_stray_hyphen_after_the_date(self):
-        # The November 2026 sheet that the old pattern missed.
-        page = heading("11/11/2026") + link("11-11-2026/WebMarketed20261111-.xls") + OCTOBER
-        sheet = find(page)
-        self.assertEqual(sheet["file"], "WebMarketed20261111-.xls")
-        self.assertEqual(sheet["published"], "2026-11-11")
-
-    def test_odd_suffixes(self):
-        for name in ("WebMarketed20261111 (1).xls", "WebMarketed20261111_final.xls",
-                     "WebMarketed20261111-updated.xls", "WEBMARKETED20261111.XLS"):
-            with self.subTest(name=name):
-                page = heading("11/11/2026") + link(f"11-11-2026/{name}") + OCTOBER
-                self.assertEqual(find(page)["file"], name)
-
-    def test_other_date_formats(self):
-        for name, expected in (("WebMarketed-11-11-2026.xls", "2026-11-11"),
-                               ("WebMarketed_2026-11-11.xlsx", "2026-11-11"),
-                               ("WebMarketed 11.11.2026.xls", "2026-11-11")):
-            with self.subTest(name=name):
-                page = link(f"prices/{name}") + OCTOBER
-                sheet = find(page)
-                self.assertEqual(sheet["file"], name)
-                self.assertEqual(sheet["published"], expected)
-
-    def test_no_date_in_name_uses_the_folder(self):
-        page = heading("12/12/2026") + link("12-12-2026/WebMarketed.xls") + OCTOBER
-        sheet = find(page)
-        self.assertEqual(sheet["file"], "WebMarketed.xls")
-        self.assertEqual(sheet["published"], "2026-12-12")
-
-    def test_no_date_anywhere_uses_the_upload_time(self):
-        page = link("WebMarketed.xls") + OCTOBER
-        sheet = find(page, {"/WebMarketed.xls": datetime.datetime(2026, 12, 3, 9, 0, tzinfo=UTC)})
-        self.assertEqual(sheet["file"], "WebMarketed.xls")
-        self.assertEqual(sheet["published"], "2026-12-03")
-
-    def test_renamed_file_found_by_its_link_text(self):
-        page = heading("12/12/2026") + link("12-12-2026/Prices%20December.xls") + OCTOBER
-        self.assertEqual(find(page)["file"], "Prices December.xls")
-
-    def test_same_date_twice_takes_the_later_upload(self):
-        page = (heading("12/12/2026")
-                + link("12-12-2026/WebMarketed20261212.xls")
-                + link("12-12-2026/WebMarketed20261212%20corrected.xls") + OCTOBER)
-        sheet = find(page, {
-            "/WebMarketed20261212.xls": datetime.datetime(2026, 12, 12, 8, 0, tzinfo=UTC),
-            "/WebMarketed20261212%20corrected.xls": datetime.datetime(2026, 12, 14, 8, 0, tzinfo=UTC),
-        })
-        self.assertEqual(sheet["file"], "WebMarketed20261212 corrected.xls")
-        self.assertEqual(sheet["published"], "2026-12-14")
-
-    def test_reupload_under_the_same_name_moves_published(self):
-        sheet = find(OCTOBER, {"/WebMarketed20261005-19-10-2026.xls": datetime.datetime(2026, 11, 2, 7, 0, tzinfo=UTC)})
-        self.assertEqual(sheet["file"], "WebMarketed20261005-19-10-2026.xls")
-        self.assertEqual(sheet["list_date"], "2026-10-05")
-        self.assertEqual(sheet["published"], "2026-11-02")
-        self.assertEqual(sheet["last_modified"], "2026-11-02T07:00:00+00:00")
-
-    def test_non_marketed_and_primary_lists_are_never_chosen(self):
-        page = (link("12-12-2026/WebNonMarketed20261212.xls", "Non Marketed Drugs Public Price List")
-                + link("12-12-2026/web%20primary%20registered%20drugs%20-%2020261212.xlsx",
-                       "List of drugs (primary registration)")
-                + OCTOBER)
-        with self.assertRaises(SystemExit):  # the 12-12 folder has no price list
-            find(page)
-
-    def test_impossible_and_future_dates_are_ignored(self):
-        page = link("WebMarketed20991231.xls") + link("WebMarketed20261345.xls") + OCTOBER
-        self.assertEqual(find(page)["file"], "WebMarketed20261005-19-10-2026.xls")
-
-    def test_announced_release_without_a_recognized_sheet_fails(self):
-        page = heading("12/12/2026") + link("12-12-2026/Liste.xls", "Liste des prix") + OCTOBER
-        with self.assertRaises(SystemExit) as raised:
-            find(page)
-        self.assertIn("2026-12-12", str(raised.exception))
-
-    def test_heading_alone_announces_a_release(self):
-        page = heading("12/12/2026") + OCTOBER
-        with self.assertRaises(SystemExit):
-            find(page)
-
-    def test_unknown_undated_spreadsheet_fails(self):
-        page = link("Liste.xls", "Liste des prix") + OCTOBER
-        with self.assertRaises(SystemExit):
-            find(page)
-
-    def test_old_unknown_spreadsheet_is_ignored(self):
-        page = OCTOBER + link("1-1-2025/Archive.xls", "Archive")
-        self.assertEqual(find(page)["file"], "WebMarketed20261005-19-10-2026.xls")
-
-    def test_page_without_any_price_list_fails(self):
-        with self.assertRaises(SystemExit):
-            find("<html><body>Maintenance</body></html>")
-
-    def test_dated_links_need_no_head_request_except_the_chosen_one(self):
-        sheet = find(OCTOBER)
-        self.assertEqual(len(sheet["asked"]), 1)
-
-
-def lndi_row(code, brand, strength, ingredients="Paracetamol", atc="N02BE01"):
+def lndi_row(code, brand, strength, ingredients="Paracetamol", atc="N02BE01", price="100000", pack="20"):
+    """A row of the committed list."""
     return {
-        "medicine_id": code, "registration_number": "", "brand_name": brand,
+        "medicine_id": code, "registration_number": f"{code}/1", "brand_name": brand,
         "generic_name": ingredients, "active_ingredients": ingredients, "atc_code": atc,
-        "brand_generic": "B", "strength": strength, "form": "Tablet", "pack": "20",
-        "company": "", "agent": "", "country": "", "official_price_lbp": "100000",
-        "currency": "LBP", "last_updated": "2026-12-03",
+        "brand_generic": "B", "strength": strength, "form": "Tablet", "pack": pack,
+        "company": "Maker", "agent": "Agent", "country": "Lebanon", "official_price_lbp": price,
+        "currency": "LBP", "last_updated": "2026-12-03", "lndi_id": "",
     }
 
 
-LNDI_TABLE = (
-    "<table><tr>" + "".join(
-        f'<td><a class="drugLink" href="#">{cell}</a></td>'
-        for cell in ("N02BE01", "PANADOL", "B", "Paracetamol - 500mg", "500mg", "Tablet", "150,000")
-    ) + "</tr></table>"
-)
-
-
-class LndiFallbackTest(unittest.TestCase):
-    """2026-12-08: the LNDI pages stopped holding the drug table, every rebuilt
-    medicine lost its ingredients and every update was rejected."""
-
-    def test_page_with_the_table_is_parsed(self):
-        rows = builder.parse_lndi_page(LNDI_TABLE)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["price"], 150000)
-
-    def test_page_without_the_table_gives_no_rows_and_a_warning(self):
-        page = "<html><head><title>Request Rejected</title></head><body>Blocked</body></html>"
-        log = io.StringIO()
-        with tempfile.TemporaryDirectory() as cache, mock.patch.object(builder, "http_text", return_value=page), \
-                contextlib.redirect_stderr(log):
-            self.assertEqual(builder.load_lndi(cache, 0), ([], "unreadable"))
-        self.assertIn("::warning::", log.getvalue())
-        self.assertIn("Request Rejected", log.getvalue())
-
-    def test_ingredients_carry_over_for_the_same_product(self):
-        previous = {"1": lndi_row("1", "PANADOL", "500mg")}
-        row = lndi_row("1", "Panadol", "500 mg", ingredients="", atc="")
-        self.assertTrue(builder.carry_over(row, previous))
-        self.assertEqual(row["active_ingredients"], "Paracetamol")
-        self.assertEqual(row["atc_code"], "N02BE01")
-
-    def test_a_reused_code_never_gets_another_products_ingredients(self):
-        previous = {"1": lndi_row("1", "PANADOL", "500mg")}
-        for brand, strength in (("ADOL", "500mg"), ("PANADOL", "1g")):
-            row = lndi_row("1", brand, strength, ingredients="", atc="")
-            self.assertFalse(builder.carry_over(row, previous))
-            self.assertEqual(row["active_ingredients"], "")
-
-    def test_build_without_the_lndi_keeps_the_previous_ingredients(self):
-        header = ["Code", "Brand name", "Strength", "Public Price LL"]
-        sheet = [[1, "PANADOL", "500mg", 160000], [2, "NEWDRUG", "10mg", 90000]]
-        with tempfile.TemporaryDirectory() as work:
-            previous = os.path.join(work, "old.csv")
-            output = os.path.join(work, "new.csv")
-            with open(previous, "w", encoding="utf-8", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=builder.COLUMNS, lineterminator="\n")
-                writer.writeheader()
-                writer.writerow(lndi_row("1", "PANADOL", "500mg"))
-            argv = ["build", "--xls", "x.xls", "--previous", previous, "--output", output]
-            with mock.patch.object(sys, "argv", argv), \
-                    mock.patch.object(builder, "read_sheet", return_value=(header, sheet, lambda value: "")), \
-                    mock.patch.object(builder, "load_lndi", return_value=([], "unreadable")), \
-                    mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), \
-                    contextlib.redirect_stderr(io.StringIO()):
-                builder.main()
-            with open(output, encoding="utf-8", newline="") as handle:
-                rows = {row["medicine_id"]: row for row in csv.DictReader(handle)}
-        self.assertEqual(rows["1"]["active_ingredients"], "Paracetamol")
-        self.assertEqual(rows["1"]["official_price_lbp"], "160000")
-        self.assertEqual(rows["2"]["active_ingredients"], "")
+def drug(lndi_id, name, dosage, price, ingredients="Paracetamol - 500mg", atc="N02BE01", form="Tablet"):
+    """A row as parse_lndi_page() returns it."""
+    return {"lndi_id": lndi_id, "atc": atc, "name": name, "brand_generic": "B", "ingredients": ingredients,
+            "dosage": dosage, "form": form, "price": price}
 
 
 # A row as the 2026-12 drug index page serves it (saved page, ?page=3).
@@ -295,7 +93,7 @@ class NewDrugIndexTest(unittest.TestCase):
         self.assertEqual(builder.last_page("<p>no links</p>"), 1)
 
     def test_a_json_answer_is_unwrapped(self):
-        body = '{"html": ' + __import__("json").dumps(new_index_page([FOSEAL])) + ', "total": 6000}'
+        body = '{"html": ' + json.dumps(new_index_page([FOSEAL])) + ', "total": 6000}'
         self.assertEqual(len(builder.parse_lndi_page(builder.page_html(body))), 1)
 
     def test_the_paging_address_is_tried_before_the_page_itself(self):
@@ -398,43 +196,140 @@ class ChangeReportTest(unittest.TestCase):
                          "0 new, 0 removed, 0 repriced, 0 with changed details")
 
 
-class RefreshIndexTest(unittest.TestCase):
-    """The daily run rebuilds from an unchanged sheet so drug index changes
-    reach the app; the 6-hourly run does not."""
+class OldLayoutTest(unittest.TestCase):
+    """The index page before 2026-12 (drugLink cells) still parses."""
 
-    SHEET = {"file": "WebMarketed20261203-8-12-2026.xls", "url": "https://www.moph.gov.lb/x.xls",
-             "published": "2026-12-08", "list_date": "2026-12-03", "last_modified": "Mon, 08 Dec 2026 10:00:00 GMT",
-             "size": "123"}
+    def test_old_rows_are_read(self):
+        table = "<table><tr>" + "".join(
+            f'<td><a class="drugLink" href="#">{cell}</a></td>'
+            for cell in ("N02BE01", "PANADOL", "B", "Paracetamol - 500mg", "500mg", "Tablet", "150,000")
+        ) + "</tr></table>"
+        rows = builder.parse_lndi_page(table)
+        self.assertEqual((len(rows), rows[0]["price"]), (1, 150000))
 
-    def run_update(self, *flags):
-        import hashlib
-        content = b"sheet"
-        current = {"version": "v1", "published": "2026-12-08", "source_url": self.SHEET["url"],
-                   "source_last_modified": self.SHEET["last_modified"], "source_size": "123",
-                   "source_sha256": hashlib.sha256(content).hexdigest()}
-        built = mock.Mock(side_effect=SystemExit("built"))
-        with mock.patch.object(sys, "argv", ["update", *flags]), \
-                mock.patch.object(updater, "latest_sheet", return_value=self.SHEET), \
-                mock.patch.object(updater, "read_manifest", return_value=current), \
-                mock.patch.object(updater, "http_get", return_value=content), \
-                mock.patch.object(updater.subprocess, "run", built), \
-                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            try:
+    def test_a_page_without_the_table_is_unreadable_and_says_why(self):
+        page = "<html><head><title>Request Rejected</title></head><body>Blocked</body></html>"
+        log = io.StringIO()
+        with tempfile.TemporaryDirectory() as cache, mock.patch.object(builder, "http_text", return_value=page), \
+                contextlib.redirect_stderr(log):
+            self.assertEqual(builder.load_lndi(cache, 0), ([], "unreadable"))
+        self.assertIn("::warning::", log.getvalue())
+        self.assertIn("Request Rejected", log.getvalue())
+
+
+class BuildRowsTest(unittest.TestCase):
+    """Each drug on the page keeps the MOPH code, pack and companies of the
+    same drug in the previous list; a drug that matches none is new."""
+
+    def build(self, drugs, previous):
+        rows, counts = builder.build_rows(drugs, previous, "2026-12-12")
+        return {row["brand_name"] + " " + str(row["official_price_lbp"]): row for row in rows}, counts
+
+    def test_same_name_and_price_keeps_the_code_and_pack(self):
+        rows, counts = self.build([drug("5719", "PANADOL", "500mg", 100000)], [lndi_row("1", "Panadol", "500mg")])
+        row = rows["PANADOL 100000"]
+        self.assertEqual((row["medicine_id"], row["pack"], row["registration_number"], row["lndi_id"]),
+                         ("1", "20", "1/1", "5719"))
+        self.assertEqual(counts["new"], 0)
+
+    def test_two_packs_repriced_keep_their_own_codes(self):
+        previous = [lndi_row("7310", "FOSEAL-800", "", "Sevelamer HCl", price="470345", pack="10"),
+                    lndi_row("8183", "FOSEAL-800", "", "Sevelamer HCl", price="7977094", pack="180")]
+        drugs = [drug("2", "FOSEAL-800", "800mg", 8100000, "Sevelamer HCl - 800mg"),
+                 drug("1", "FOSEAL-800", "800mg", 480000, "Sevelamer HCl - 800mg")]
+        rows, _ = self.build(drugs, previous)
+        self.assertEqual((rows["FOSEAL-800 480000"]["medicine_id"], rows["FOSEAL-800 480000"]["pack"]), ("7310", "10"))
+        self.assertEqual((rows["FOSEAL-800 8100000"]["medicine_id"], rows["FOSEAL-800 8100000"]["pack"]),
+                         ("8183", "180"))
+
+    def test_a_new_drug_gets_an_id_from_the_page_and_no_borrowed_details(self):
+        rows, counts = self.build([drug("6001", "NEWDRUG", "10mg", 90000, "Newcillin - 10mg")],
+                                  [lndi_row("1", "PANADOL", "500mg")])
+        row = rows["NEWDRUG 90000"]
+        self.assertEqual((row["medicine_id"], row["pack"], row["company"]), ("L6001", "", ""))
+        self.assertEqual(counts["new"], 1)
+
+    def test_a_reused_name_with_other_ingredients_is_not_matched(self):
+        rows, _ = self.build([drug("9", "ADOL", "500mg", 120000, "Ibuprofen - 400mg")],
+                             [lndi_row("1", "ADOL", "500mg", price="100000")])
+        self.assertEqual(rows["ADOL 120000"]["medicine_id"], "L9")
+
+    def test_the_page_id_wins_once_the_list_has_it(self):
+        old = dict(lndi_row("1", "PANADOL", "500mg"), lndi_id="5719")
+        rows, _ = self.build([drug("5719", "PANADOL EXTRA", "500mg", 150000)], [old])
+        self.assertEqual(rows["PANADOL EXTRA 150000"]["medicine_id"], "1")
+
+    def test_drugs_without_a_price_are_left_out(self):
+        rows, counts = self.build([drug("1", "A", "1mg", None), drug("2", "B", "1mg", 5000)], [])
+        self.assertEqual(list(rows), ["B 5000"])
+        self.assertEqual(counts["unpriced"], 1)
+
+    def test_the_date_moves_only_when_the_list_changed(self):
+        old = dict(lndi_row("1", "PANADOL", "500mg"), lndi_id="5719", strength="500mg", form="Tablet",
+                   generic_name="Paracetamol", active_ingredients="Paracetamol")
+        same = [drug("5719", "PANADOL", "500mg", 100000)]
+        rows, _ = self.build(same, [old])
+        self.assertEqual(rows["PANADOL 100000"]["last_updated"], "2026-12-03")
+        rows, _ = self.build([drug("5719", "PANADOL", "500mg", 110000)], [old])
+        self.assertEqual(rows["PANADOL 110000"]["last_updated"], "2026-12-12")
+
+    def test_main_builds_nothing_from_a_partly_read_page(self):
+        with tempfile.TemporaryDirectory() as work:
+            output = os.path.join(work, "new.csv")
+            argv = ["build", "--output", output, "--previous", os.path.join(work, "none.csv")]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(builder, "load_lndi", return_value=([drug("1", "A", "1mg", 1)], "partial")), \
+                    mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), self.assertRaises(SystemExit):
+                builder.main()
+            self.assertFalse(os.path.exists(output))
+
+
+class UpdateTest(unittest.TestCase):
+    """update_moph_dataset.py publishes only a changed, sane list."""
+
+    def run_update(self, old_rows, new_rows, manifest):
+        with tempfile.TemporaryDirectory() as work:
+            csv_path, manifest_path = os.path.join(work, "list.csv"), os.path.join(work, "list.json")
+            write_list(csv_path, old_rows)
+            with open(manifest_path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(manifest))
+
+            def build(command, check):
+                write_list(command[command.index("--output") + 1], new_rows)
+
+            out = io.StringIO()
+            with mock.patch.object(updater, "CSV_PATH", csv_path), \
+                    mock.patch.object(updater, "MANIFEST_PATH", manifest_path), \
+                    mock.patch.object(updater.subprocess, "run", side_effect=build), \
+                    mock.patch.object(sys, "argv", ["update"]), \
+                    mock.patch.dict(os.environ, {"GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": ""}), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 updater.main()
-            except SystemExit as stop:
-                return str(stop)
-        return "unchanged"
+                manifest = updater.read_manifest()
+            return out.getvalue(), manifest
 
-    def test_the_regular_run_skips_an_unchanged_sheet(self):
-        self.assertEqual(self.run_update(), "unchanged")
+    def rows(self, count, price="100000"):
+        return [dict(lndi_row(str(i), f"DRUG{i}", "1mg", price=price), lndi_id=str(i)) for i in range(count)]
 
-    def test_refresh_index_rebuilds_an_unchanged_sheet(self):
-        self.assertEqual(self.run_update("--refresh-index"), "built")
+    def test_an_unchanged_list_is_not_published(self):
+        output, manifest = self.run_update(self.rows(1200), self.rows(1200), {"version": "v1", "rows": 1200})
+        self.assertIn("changed=false", output)
+        self.assertEqual(manifest["version"], "v1")
 
-    def test_refresh_index_never_goes_back_to_an_older_sheet(self):
-        with mock.patch.dict(self.SHEET, {"published": "2026-12-01"}):
-            self.assertEqual(self.run_update("--refresh-index"), "unchanged")
+    def test_a_changed_list_moves_the_manifest_forward(self):
+        old_manifest = {"version": "2026-12-03_x", "published": "2026-12-03", "rows": 1200}
+        new = self.rows(1200)
+        new[0]["official_price_lbp"] = "120000"
+        output, manifest = self.run_update(self.rows(1200), new, old_manifest)
+        self.assertIn("changed=true", output)
+        self.assertIn("0 new, 0 removed, 1 repriced", output)
+        self.assertGreater(manifest["published"], "2026-12-03")
+        self.assertTrue(manifest["version"].startswith(manifest["published"] + "_moph-index_"))
+        self.assertEqual(manifest["source_url"], builder.LNDI_VIEW_URL)
+
+    def test_a_list_that_lost_many_medicines_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            self.run_update(self.rows(1200), self.rows(1100)[:900], {"version": "v1", "rows": 1200})
 
 
 if __name__ == "__main__":

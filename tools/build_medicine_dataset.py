@@ -1,37 +1,37 @@
-"""Builds assets/medicines/lebanon_medicine_prices.csv from official MOPH sources.
+"""Builds assets/medicines/lebanon_medicine_prices.csv from the MOPH drug index.
 
-Sources (both published by the Lebanese Ministry of Public Health):
-  1. Drugs Public Price List (XLS) - code, registration, brand, strength,
-     presentation, form, agent, manufacturer, country, public price.
-     https://www.moph.gov.lb/en/Pages/3/3101/drugs-public-price-list
-  2. Lebanon National Drug Index (LNDI) - ATC code and active ingredients,
-     which the price list does not contain. Since 2026-12 it is the page
-     "الدليل الوطني للأدوية المسجّلة في لبنان" (LNDI_VIEW_URL), whose table is
-     paged through LNDI_AJAX_URL (?page=N, 16 drugs a page, ~375 pages).
+Since December 2026 MOPH publishes its medicine list as one page,
+"الدليل الوطني للأدوية المسجّلة في لبنان" (LNDI_VIEW_URL), instead of the
+"Drugs Public Price List" spreadsheet it had before. The page's table pages
+through LNDI_AJAX_URL (?page=N, 16 drugs a page, ~375 pages); each row has the
+ATC code, name, brand or generic, ingredients ("Paracetamol - 500mg, ..."),
+dosage, form and public price in LBP.
 
-The two are joined on (normalized brand name, public price), falling back to
-(brand, strength) and then brand alone when that is unambiguous. A row the
-LNDI does not match keeps the ingredients the previous list (--previous, the
-committed CSV by default) had for the same MOPH code, brand and strength;
-those came from the LNDI too. Rows that still cannot be joined keep their
-price-list data with empty ingredients.
-
-If the LNDI pages come back without the drug table (MOPH changed the page or
-turned the request away), the build goes on with the previous list's
-ingredients and prints a ::warning:: saying what the page returned.
+The table has no MOPH code, registration number, pack, manufacturer, agent or
+country (only the drug's details window has those, loaded by a script whose
+address is not known yet). So each drug is matched to the previous list
+(--previous, the committed CSV by default):
+  1. by the page's own drug id (the lndi_id column, once a list has it),
+  2. by name and price, then name and dosage, then name alone when the drugs
+     of that name pair up one to one (packs keep their price order),
+and keeps that row's MOPH code and those columns. A drug that matches nothing
+is new: its medicine_id is "L" plus the page's drug id, and those columns stay
+empty. A previous drug the page no longer lists is dropped. A drug the page
+lists without a price is left out, as the old price list did with medicines
+that are not marketed.
 
 Usage:
-  pip install xlrd openpyxl
-  python tools/build_medicine_dataset.py --xls path/to/WebMarketed.xls \
-      [--cache-dir .moph_cache] [--delay 1.0] [--previous old.csv]
+  python tools/build_medicine_dataset.py [--cache-dir .moph_cache] [--delay 1.0]
+      [--previous old.csv] [--output new.csv]
 
-The LNDI pages are cached in --cache-dir so re-runs do not hit the MOPH
-server again. Keep --delay polite; the script fetches every LNDI page.
+The pages are cached in --cache-dir so re-runs do not hit the MOPH server
+again. Keep --delay polite; the script reads every page.
 """
 
 import argparse
 import csv
 import datetime
+import hashlib
 import html
 import json
 import os
@@ -41,20 +41,17 @@ import time
 import urllib.parse
 import urllib.request
 
-import xlrd
-
-PRICE_LIST_URL = "https://www.moph.gov.lb/en/Pages/3/3101/drugs-public-price-list"
 # The drug index page (2026-12 site) and the address its table pages through.
 LNDI_VIEW_URL = ("https://www.moph.gov.lb/view/20121/"
                  + urllib.parse.quote("الدليل-الوطني-للأدوية-المسجّلة-في-لبنان-20000"))
 LNDI_AJAX_URL = "https://www.moph.gov.lb/drugs-ajax/search?page={page}"
 LNDI_URL = LNDI_VIEW_URL
 OUTPUT = os.path.join(os.path.dirname(__file__), "..", "assets", "medicines", "lebanon_medicine_prices.csv")
-# The same browser-like agent update_moph_dataset.py uses for the price list,
-# which the MOPH server accepts.
+# A browser-like agent, which the MOPH server accepts.
 USER_AGENT = "Mozilla/5.0 (PharmaLens dataset builder)"
-# Columns that come from the LNDI and can be carried over from the last list.
-LNDI_COLUMNS = ("generic_name", "active_ingredients", "atc_code", "brand_generic")
+# Columns the page does not have, kept from the previous list's row for the
+# same drug.
+KEPT_COLUMNS = ("registration_number", "pack", "company", "agent", "country")
 # More pages than this means the paging links were misread.
 MAX_LNDI_PAGES = 2000
 
@@ -62,11 +59,13 @@ COLUMNS = [
     "medicine_id", "registration_number", "brand_name", "generic_name",
     "active_ingredients", "atc_code", "brand_generic", "strength", "form",
     "pack", "company", "agent", "country", "official_price_lbp", "currency",
-    "last_updated",
+    "last_updated", "lndi_id",
 ]
 # "source", "source_url" and "notes" were dropped in 2026-10: they were the
 # same on every row (or repeated other columns) and made up two thirds of the
-# file every phone downloads. The app links to PRICE_LIST_URL itself.
+# file every phone downloads. The app links to the MOPH page itself.
+# last_updated is the day this list last changed (the app shows it as the
+# list's date); a rebuild with no change keeps the previous day.
 
 
 def norm(value):
@@ -224,22 +223,22 @@ def set_output(**values):
 
 
 def load_lndi(cache_dir, delay):
-    """(LNDI rows, status). Status is "ok", "partial" (some pages could not be
-    read; their drugs fall back to the previous list) or "unreadable" (rows is
-    then [])."""
+    """(index rows, status). Status is "ok", "partial" (some pages could not
+    be read) or "unreadable" (rows is then []). Only "ok" is built: a missing
+    page would look like its drugs were withdrawn."""
     os.makedirs(cache_dir, exist_ok=True)
     try:
         first, url = fetch_lndi_page(1, cache_dir, delay)
     except Exception as error:
         print(f"::warning::Could not read the MOPH drug index (LNDI) at {LNDI_AJAX_URL.format(page=1)}: "
-              f"{error}. Ingredients are carried over from the previous list.", file=sys.stderr)
+              f"{error}. The list was not changed.", file=sys.stderr)
         return [], "unreadable"
     rows = parse_lndi_page(first)
     if not rows:
         print(f"::warning::The MOPH drug index (LNDI) page {url or LNDI_VIEW_URL} has no drug table the "
               f"script can read ({describe_page(first)}). MOPH changed the page or turned the request away; "
-              "update parse_lndi_page() and LNDI_AJAX_URL in tools/build_medicine_dataset.py. Ingredients are "
-              "carried over from the previous list, so new registrations get none until then.", file=sys.stderr)
+              "update parse_lndi_page() and LNDI_AJAX_URL in tools/build_medicine_dataset.py. The list was not "
+              "changed.", file=sys.stderr)
         return [], "unreadable"
     total = last_page(first)
     print(f"LNDI page 1/{total}: {len(rows)} rows ({url})", file=sys.stderr)
@@ -274,194 +273,169 @@ def load_lndi(cache_dir, delay):
             unique.append(row)
     if missing:
         print(f"::warning::{len(missing)} of {total} MOPH drug index (LNDI) pages could not be read "
-              f"(pages {', '.join(map(str, missing[:20]))}{'…' if len(missing) > 20 else ''}). Their drugs keep "
-              "the previous list's ingredients.", file=sys.stderr)
+              f"(pages {', '.join(map(str, missing[:20]))}{'…' if len(missing) > 20 else ''}), so the list was not "
+              "changed; the next run tries again.", file=sys.stderr)
         return unique, "partial"
     return unique, "ok"
 
 
-REQUIRED_COLUMNS = ("Code", "Brand name", "Public Price LL")
-
-
 def load_previous(path):
-    """The last list's rows by MOPH code, or {} when there is none."""
+    """The previous list's rows, in file order, one per MOPH code; [] when
+    there is none."""
     try:
         with open(path, encoding="utf-8", newline="") as handle:
             rows = list(csv.DictReader(handle))
     except OSError:
-        return {}
-    previous = {}
+        return []
+    seen, unique = set(), []
     for row in rows:
-        if row.get("medicine_id") and row.get("active_ingredients"):
-            previous.setdefault(row["medicine_id"], row)
-    return previous
+        code = row.get("medicine_id")
+        if code and code not in seen:
+            seen.add(code)
+            unique.append(row)
+    return unique
 
 
-def carry_over(row, previous):
-    """Copies the LNDI columns from the last list's row for the same product.
-    The code, brand and strength must all match, so a code MOPH reused for
-    another product never gets the old product's ingredients."""
-    old = previous.get(row["medicine_id"])
-    if (old is None or norm(old.get("brand_name")) != norm(row["brand_name"])
-            or norm(old.get("strength")) != norm(row["strength"])):
-        return False
-    for column in LNDI_COLUMNS:
-        row[column] = old.get(column, "")
-    return True
+def ingredient_key(text):
+    return tuple(sorted(norm(name) for name in split_ingredients(text) if norm(name)))
 
 
-def read_sheet(path):
-    """(header, data rows, cell -> ISO date) for the first sheet of an .xls or
-    .xlsx file. The format is read from the file itself, not its name: MOPH
-    publishes both."""
-    with open(path, "rb") as handle:
-        magic = handle.read(8)
+def old_ingredient_key(row):
+    names = (row.get("active_ingredients") or "").split("|")
+    return tuple(sorted(norm(name) for name in names if norm(name)))
 
-    if magic.startswith(b"PK"):  # .xlsx (a zip)
-        import openpyxl
 
-        book = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        rows = [list(row) for row in book.worksheets[0].iter_rows(values_only=True)]
-        rows = [["" if value is None else value for value in row] for row in rows]
-        if not rows:
-            raise SystemExit(f"{path} is empty.")
+def price_of(value):
+    digits = re.sub(r"[^0-9]", "", str(value or "").split(".")[0])
+    return int(digits) if digits else None
 
-        def to_date(value):
-            if isinstance(value, datetime.datetime):
-                return value.date().isoformat()
-            if isinstance(value, datetime.date):
-                return value.isoformat()
-            if isinstance(value, (int, float)):
-                return excel_date(value, 0)
-            return ""
 
-        return [str(h).strip() for h in rows[0]], rows[1:], to_date
+def match_previous(drugs, previous):
+    """{index of drug in drugs: previous row}. See the module docstring."""
+    matched, used = {}, set()
 
-    if magic.startswith(b"\xd0\xcf\x11\xe0"):  # .xls (BIFF)
-        book = xlrd.open_workbook(path)
-        sheet = book.sheet_by_index(0)
-        rows = [sheet.row_values(r) for r in range(sheet.nrows)]
-        return [str(h).strip() for h in rows[0]], rows[1:], lambda value: excel_date(value, book.datemode)
+    def free_old(rows):
+        return [r for r in rows if id(r) not in used]
 
-    raise SystemExit(
-        f"{path} is not an Excel file (starts with {magic!r}); MOPH may have returned an error page."
+    def link(i, row):
+        matched[i] = row
+        used.add(id(row))
+
+    by_lndi = {r["lndi_id"]: r for r in previous if r.get("lndi_id")}
+    for i, drug in enumerate(drugs):
+        old = by_lndi.get(drug["lndi_id"]) if drug["lndi_id"] else None
+        if old is not None and id(old) not in used:
+            link(i, old)
+
+    def same_ingredients(drug, old):
+        old_key = old_ingredient_key(old)
+        return not old_key or old_key == ingredient_key(drug["ingredients"])
+
+    keys = (
+        (lambda d: (norm(d["name"]), d["price"]), lambda r: (norm(r["brand_name"]), price_of(r["official_price_lbp"]))),
+        (lambda d: (norm(d["name"]), norm(d["dosage"])), lambda r: (norm(r["brand_name"]), norm(r["strength"]))),
+        (lambda d: norm(d["name"]), lambda r: norm(r["brand_name"])),
     )
+    for drug_key, old_key in keys:
+        new_groups, old_groups = {}, {}
+        for i, drug in enumerate(drugs):
+            if i not in matched:
+                new_groups.setdefault(drug_key(drug), []).append(i)
+        for row in free_old(previous):
+            old_groups.setdefault(old_key(row), []).append(row)
+        for key, indexes in new_groups.items():
+            olds = old_groups.get(key, [])
+            if not olds or len(olds) != len(indexes):
+                continue
+            # Equal counts pair up in price order: a brand's packs keep their
+            # order when MOPH reprices them.
+            indexes = sorted(indexes, key=lambda i: (drugs[i]["price"] or 0, drugs[i]["lndi_id"]))
+            olds = sorted(olds, key=lambda r: (price_of(r["official_price_lbp"]) or 0, r["medicine_id"]))
+            if all(same_ingredients(drugs[i], old) for i, old in zip(indexes, olds)):
+                for i, old in zip(indexes, olds):
+                    link(i, old)
+    return matched
 
 
-def excel_date(value, datemode):
-    try:
-        return datetime.datetime(*xlrd.xldate_as_tuple(float(value), datemode)).date().isoformat()
-    except Exception:
-        return ""
+def new_id(drug):
+    if drug["lndi_id"]:
+        return f"L{drug['lndi_id']}"
+    text = "|".join(str(drug[k]) for k in ("name", "ingredients", "dosage", "form", "price"))
+    return "L" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+
+
+def build_rows(drugs, previous, today):
+    """(output rows, counts). drugs are parsed index rows; previous is
+    load_previous(); today is the ISO date put on a list that changed."""
+    priced = [d for d in drugs if d["price"]]
+    matched = match_previous(priced, previous)
+    rows, seen_ids = [], set()
+    for i, drug in enumerate(priced):
+        old = matched.get(i)
+        ingredients = split_ingredients(drug["ingredients"])
+        medicine_id = old["medicine_id"] if old else new_id(drug)
+        if medicine_id in seen_ids:  # the page listed the same drug twice
+            continue
+        seen_ids.add(medicine_id)
+        row = {
+            "medicine_id": medicine_id,
+            "brand_name": drug["name"],
+            "generic_name": " + ".join(ingredients),
+            # The app splits list fields on "|" (commas appear inside names).
+            "active_ingredients": " | ".join(ingredients),
+            "atc_code": drug["atc"],
+            "brand_generic": drug["brand_generic"],
+            "strength": drug["dosage"],
+            "form": drug["form"],
+            "official_price_lbp": drug["price"],
+            "currency": "LBP",
+            "last_updated": "",
+            "lndi_id": drug["lndi_id"],
+        }
+        for column in KEPT_COLUMNS:
+            row[column] = (old or {}).get(column, "")
+        rows.append(row)
+
+    def content(row):
+        return tuple(str(row.get(c) or "") for c in COLUMNS if c != "last_updated")
+
+    unchanged = sorted(map(content, rows)) == sorted(map(content, previous))
+    dates = [r.get("last_updated") for r in previous if r.get("last_updated")]
+    list_date = max(set(dates), key=dates.count) if unchanged and dates else today
+    for row in rows:
+        row["last_updated"] = list_date
+    counts = {"drugs": len(drugs), "unpriced": len(drugs) - len(priced), "matched": len(matched),
+              "new": len(priced) - len(matched)}
+    return rows, counts
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--xls", required=True)
     parser.add_argument("--cache-dir", default=".moph_cache")
     parser.add_argument("--delay", type=float, default=1.0)
     parser.add_argument("--output", default=OUTPUT)
     parser.add_argument("--previous", default=OUTPUT,
-                        help="last list, whose ingredients fill rows the LNDI does not match")
+                        help="last list, whose MOPH codes, packs and companies are kept for the same drugs")
     args = parser.parse_args()
 
-    header, data_rows, to_date = read_sheet(args.xls)
-    col = {name: index for index, name in enumerate(header)}
-    missing = [name for name in REQUIRED_COLUMNS if name not in col]
-    if missing:
-        raise SystemExit(
-            f"The MOPH sheet has no {', '.join(missing)} column; its columns are {header}. "
-            "MOPH changed the sheet layout: update build_medicine_dataset.py."
-        )
+    drugs, status = load_lndi(args.cache_dir, args.delay)
+    set_output(lndi_rows=len(drugs), lndi_status=status)
+    if status != "ok":
+        # A missing page would look like its drugs were withdrawn.
+        raise SystemExit(f"The MOPH drug index could not be read completely ({status}); nothing was built.")
 
-    lndi, lndi_status = load_lndi(args.cache_dir, args.delay)
-    previous = load_previous(args.previous)
-    # Lets the workflow flag the run after the new prices are published.
-    set_output(lndi_rows=len(lndi), lndi_status=lndi_status)
-    by_price, by_strength, by_brand = {}, {}, {}
-    for row in lndi:
-        brand = norm(row["name"])
-        by_price.setdefault((brand, row["price"]), []).append(row)
-        by_strength.setdefault((brand, norm(row["dosage"])), []).append(row)
-        by_brand.setdefault(brand, []).append(row)
-
-    def pick(candidates):
-        if not candidates:
-            return None
-        ingredient_sets = {tuple(split_ingredients(c["ingredients"])) for c in candidates}
-        return candidates[0] if len(ingredient_sets) == 1 else None
-
-    output_rows, joined, carried = [], 0, 0
-    for values in data_rows:
-        values = list(values) + [""] * (len(header) - len(values))
-
-        def get(name):
-            value = values[col[name]] if name in col else ""
-            if isinstance(value, float) and value.is_integer():
-                value = int(value)
-            # The app reads the CSV line by line, so fields must not contain
-            # line breaks (a few MOPH cells do).
-            return " ".join(str(value).split())
-
-        brand = get("Brand name")
-        if not brand:
-            continue
-        price_raw = values[col["Public Price LL"]]
-        # A number, or text such as "1,234,567" if MOPH ever formats it.
-        price_text = re.sub(r"[^\d.]", "", str(price_raw))
-        price = int(round(float(price_text))) if price_text.strip(".") else None
-        key = norm(brand)
-
-        match = pick(by_price.get((key, price), []))
-        if match is None:
-            match = pick(by_strength.get((key, norm(get("Strength"))), []))
-        if match is None:
-            match = pick(by_brand.get(key, []))
-        if match is not None:
-            joined += 1
-
-        ingredients = split_ingredients(match["ingredients"]) if match else []
-        updated = to_date(values[col["Exch_Dates"]]) if "Exch_Dates" in col else ""
-        form = get("Form") or (match["form"] if match else "")
-
-        row = {
-            "medicine_id": get("Code"),
-            "registration_number": get("Registration number"),
-            "brand_name": brand,
-            "generic_name": " + ".join(ingredients),
-            # The app splits list fields on "|" (commas appear inside names).
-            "active_ingredients": " | ".join(ingredients),
-            "atc_code": match["atc"] if match else "",
-            "brand_generic": match["brand_generic"] if match else "",
-            "strength": get("Strength"),
-            "form": form,
-            "pack": get("Presentation"),
-            "company": get("Manufacturer"),
-            "agent": get("Agent"),
-            "country": get("Country"),
-            "official_price_lbp": price if price is not None else "",
-            "currency": "LBP",
-            "last_updated": updated,
-        }
-        if match is None and carry_over(row, previous):
-            carried += 1
-        output_rows.append(row)
-
-    dates = [row["last_updated"] for row in output_rows if row["last_updated"]]
-    if dates:
-        list_date = max(set(dates), key=dates.count)
-        for row in output_rows:
-            row["last_updated"] = row["last_updated"] or list_date
-
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    rows, counts = build_rows(drugs, load_previous(args.previous), today)
     with open(args.output, "w", encoding="utf-8", newline="") as handle:
         # "\n" on every OS: the default "\r\n" made a rebuild on Linux (GitHub
         # Actions) look like every line changed.
         writer = csv.DictWriter(handle, fieldnames=COLUMNS, lineterminator="\n")
         writer.writeheader()
-        writer.writerows(output_rows)
+        writer.writerows(rows)
 
-    print(f"Wrote {len(output_rows)} medicines ({joined + carried} with ingredients: {joined} from the LNDI, "
-          f"{carried} carried over from the previous list) to {args.output}", file=sys.stderr)
+    print(f"Wrote {len(rows)} medicines to {args.output}: {counts['matched']} kept their MOPH code, "
+          f"{counts['new']} are new; {counts['unpriced']} of {counts['drugs']} drugs on the page have no "
+          "price and were left out.", file=sys.stderr)
 
 
 if __name__ == "__main__":
