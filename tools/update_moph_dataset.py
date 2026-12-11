@@ -7,6 +7,7 @@ run by hand:
   pip install xlrd openpyxl
   python tools/update_moph_dataset.py                       # only rebuilds when the sheet changed
   python tools/update_moph_dataset.py --force               # rebuild anyway
+  python tools/update_moph_dataset.py --refresh-index       # re-read the drug index (daily run)
   python tools/update_moph_dataset.py --allow-price-jumps   # accept a large repricing
 
 Writes, next to the CSV, lebanon_medicine_prices.json: a small manifest the app
@@ -26,6 +27,14 @@ MOPH names its files by hand, so nothing here depends on one naming pattern:
     or a dated folder) than the sheet that was found, or has a spreadsheet it
     cannot classify that may be newer, the run fails instead of reporting "up
     to date", so GitHub notifies the maintainer.
+
+The drug index (ingredients, ATC) changes without a new price sheet, so the
+workflow also runs once a day with --refresh-index: it rebuilds from the
+current sheet and publishes only if the list actually changed.
+
+Every rebuild reports what changed against the committed list: medicines that
+are new, removed, repriced, or whose details (ingredients, ATC, form, ...)
+changed. The counts go in the commit message and the GitHub run summary.
 
 The manifest always moves forward for the app: a rebuilt list gets a
 `published` date no older than the current one and a new `version`, which is
@@ -320,6 +329,93 @@ def set_output(**values):
                 handle.write(f"{key}={value}\n")
 
 
+# Columns compared for "details changed". Price is reported on its own;
+# last_updated moves with every sheet and says nothing about the medicine.
+DETAIL_COLUMNS = (
+    "registration_number", "brand_name", "generic_name", "active_ingredients", "atc_code",
+    "brand_generic", "strength", "form", "pack", "company", "agent", "country",
+)
+REPORT_EXAMPLES = 20
+
+
+def read_rows(path):
+    """Rows by MOPH code (the first row of a code, as the app keeps it)."""
+    try:
+        with open(path, encoding="utf-8", newline="") as handle:
+            rows = {}
+            for row in csv.DictReader(handle):
+                code = row.get("medicine_id")
+                if code:
+                    rows.setdefault(code, row)
+            return rows
+    except OSError:
+        return {}
+
+
+def compare_lists(old_path, new_path):
+    """What changed between two lists, by MOPH code: {"added": [row],
+    "removed": [row], "repriced": [(old, new)], "details": [(old, new, [column])]}."""
+    old, new = read_rows(old_path), read_rows(new_path)
+    changes = {"added": [], "removed": [], "repriced": [], "details": []}
+    for code, row in new.items():
+        before = old.get(code)
+        if before is None:
+            changes["added"].append(row)
+            continue
+        if (before.get("official_price_lbp") or "") != (row.get("official_price_lbp") or ""):
+            changes["repriced"].append((before, row))
+        columns = [c for c in DETAIL_COLUMNS if (before.get(c) or "") != (row.get(c) or "")]
+        if columns:
+            changes["details"].append((before, row, columns))
+    changes["removed"] = [row for code, row in old.items() if code not in new]
+    return changes
+
+
+def change_counts(changes):
+    return (f"{len(changes['added'])} new, {len(changes['removed'])} removed, "
+            f"{len(changes['repriced'])} repriced, {len(changes['details'])} with changed details")
+
+
+def change_report(changes):
+    """Markdown for the GitHub run summary."""
+    def name(row):
+        parts = [row.get("brand_name", ""), row.get("strength", ""), row.get("form", "")]
+        return f"{' '.join(p for p in parts if p)} (code {row.get('medicine_id', '')})"
+
+    def price(value):
+        return f"{int(float(value)):,} LBP" if (value or "").replace(".", "", 1).isdigit() else "no price"
+
+    sections = [
+        ("New medicines", [name(r) for r in changes["added"]]),
+        ("Removed medicines", [name(r) for r in changes["removed"]]),
+        ("Price changes", [f"{name(n)}: {price(o.get('official_price_lbp'))} → {price(n.get('official_price_lbp'))}"
+                           for o, n in changes["repriced"]]),
+        ("Changed details", [f"{name(n)}: " + "; ".join(
+            f"{c} {o.get(c) or '(empty)'!r} → {n.get(c) or '(empty)'!r}" for c in cols)
+            for o, n, cols in changes["details"]]),
+    ]
+    lines = [f"### MOPH list changes: {change_counts(changes)}", ""]
+    for title, items in sections:
+        if not items:
+            continue
+        lines.append(f"**{title} ({len(items)})**")
+        lines += [f"- {item}" for item in items[:REPORT_EXAMPLES]]
+        if len(items) > REPORT_EXAMPLES:
+            lines.append(f"- … and {len(items) - REPORT_EXAMPLES} more")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def publish_report(changes):
+    """Prints the change report and adds it to the GitHub run summary."""
+    report = change_report(changes)
+    print(report, file=sys.stderr)
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if target:
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write(report + "\n")
+
+
 def unchanged(current, message):
     print(message, file=sys.stderr)
     set_output(changed="false", version=current.get("version", ""), message="")
@@ -340,8 +436,12 @@ def main():
     parser.add_argument("--force", action="store_true", help="rebuild even if the sheet did not change")
     parser.add_argument("--allow-price-jumps", action="store_true",
                         help="accept a list where many prices changed more than threefold")
+    parser.add_argument("--refresh-index", action="store_true",
+                        help="rebuild from the current sheet to pick up drug index changes "
+                             "(publishes only if the list changed)")
     parser.add_argument("--delay", type=float, default=1.0, help="seconds between LNDI page requests")
     args = parser.parse_args()
+    rebuild = args.force or args.refresh_index
 
     sheet = latest_sheet()
     current = read_manifest()
@@ -356,7 +456,7 @@ def main():
         return
 
     # Cheap check first: the same file at the same upload time and size.
-    if (not args.force and current.get("source_sha256") and current.get("source_url") == sheet["url"]
+    if (not rebuild and current.get("source_sha256") and current.get("source_url") == sheet["url"]
             and sheet["last_modified"] and current.get("source_last_modified") == sheet["last_modified"]
             and sheet["size"] and current.get("source_size") == sheet["size"]):
         unchanged(current, "Already up to date (same file, upload time and size).")
@@ -369,7 +469,7 @@ def main():
             handle.write(http_get(sheet["url"], timeout=300))
         source_sha256 = sha256_file(sheet_path)
 
-        if not args.force and current.get("source_sha256") == source_sha256:
+        if not rebuild and current.get("source_sha256") == source_sha256:
             unchanged(current, "Already up to date (the sheet's content has not changed).")
             return
 
@@ -398,6 +498,8 @@ def main():
         if problems:
             raise SystemExit("New list rejected: " + "; ".join(problems))
 
+        changes = compare_lists(CSV_PATH, new_csv)
+
         if read_normalized(new_csv) == read_normalized(CSV_PATH):
             # Same prices (e.g. a re-upload of an identical sheet). Phones have
             # nothing to download; only remember the file so it is not rebuilt
@@ -412,6 +514,7 @@ def main():
                        message=f"data: record MOPH sheet fingerprint ({sheet['file']})")
             return
 
+        publish_report(changes)
         shutil.copyfile(new_csv, CSV_PATH)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -435,7 +538,8 @@ def main():
     write_manifest(manifest)
 
     print(f"Updated to {manifest['version']}: {rows} medicines, {with_ingredients} with ingredients.", file=sys.stderr)
-    set_output(changed="true", version=manifest["version"], message=f"data: MOPH price list {manifest['version']}")
+    set_output(changed="true", version=manifest["version"],
+               message=f"data: MOPH price list {manifest['version']} ({change_counts(changes)})")
 
 
 if __name__ == "__main__":

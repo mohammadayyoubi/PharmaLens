@@ -5,8 +5,9 @@ Sources (both published by the Lebanese Ministry of Public Health):
      presentation, form, agent, manufacturer, country, public price.
      https://www.moph.gov.lb/en/Pages/3/3101/drugs-public-price-list
   2. Lebanon National Drug Index (LNDI) - ATC code and active ingredients,
-     which the price list does not contain.
-     https://www.moph.gov.lb/en/Drugs/index/3/4848/lebanon-national-drug-index-lndi-
+     which the price list does not contain. Since 2026-12 it is the page
+     "الدليل الوطني للأدوية المسجّلة في لبنان" (LNDI_VIEW_URL), whose table is
+     paged through LNDI_AJAX_URL (?page=N, 16 drugs a page, ~375 pages).
 
 The two are joined on (normalized brand name, public price), falling back to
 (brand, strength) and then brand alone when that is unambiguous. A row the
@@ -22,33 +23,40 @@ ingredients and prints a ::warning:: saying what the page returned.
 Usage:
   pip install xlrd openpyxl
   python tools/build_medicine_dataset.py --xls path/to/WebMarketed.xls \
-      [--cache-dir .moph_cache] [--delay 2.0] [--previous old.csv]
+      [--cache-dir .moph_cache] [--delay 1.0] [--previous old.csv]
 
 The LNDI pages are cached in --cache-dir so re-runs do not hit the MOPH
-server again. Keep --delay polite; the script fetches ~60 pages.
+server again. Keep --delay polite; the script fetches every LNDI page.
 """
 
 import argparse
 import csv
 import datetime
 import html
+import json
 import os
 import re
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 import xlrd
 
-LNDI_PAGE_URL = "https://www.moph.gov.lb/en/Drugs/index/3/4848/page:{page}/limit:100"
 PRICE_LIST_URL = "https://www.moph.gov.lb/en/Pages/3/3101/drugs-public-price-list"
-LNDI_URL = "https://www.moph.gov.lb/en/Drugs/index/3/4848/lebanon-national-drug-index-lndi-"
+# The drug index page (2026-12 site) and the address its table pages through.
+LNDI_VIEW_URL = ("https://www.moph.gov.lb/view/20121/"
+                 + urllib.parse.quote("الدليل-الوطني-للأدوية-المسجّلة-في-لبنان-20000"))
+LNDI_AJAX_URL = "https://www.moph.gov.lb/drugs-ajax/search?page={page}"
+LNDI_URL = LNDI_VIEW_URL
 OUTPUT = os.path.join(os.path.dirname(__file__), "..", "assets", "medicines", "lebanon_medicine_prices.csv")
 # The same browser-like agent update_moph_dataset.py uses for the price list,
 # which the MOPH server accepts.
 USER_AGENT = "Mozilla/5.0 (PharmaLens dataset builder)"
 # Columns that come from the LNDI and can be carried over from the last list.
 LNDI_COLUMNS = ("generic_name", "active_ingredients", "atc_code", "brand_generic")
+# More pages than this means the paging links were misread.
+MAX_LNDI_PAGES = 2000
 
 COLUMNS = [
     "medicine_id", "registration_number", "brand_name", "generic_name",
@@ -66,35 +74,104 @@ def norm(value):
     return re.sub(r"[^A-Z0-9%.]+", "", value)
 
 
-def fetch(url, cache_path, delay):
+def http_text(url, headers=None):
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    with urllib.request.urlopen(request, timeout=90) as response:
+        return response.read().decode("utf-8", errors="replace")
+
+
+def page_html(body):
+    """The page's HTML. The paging address may answer with JSON that wraps
+    the table's HTML; then every string in it is joined."""
+    stripped = body.lstrip()
+    if not stripped.startswith(("{", "[")):
+        return body
+    try:
+        data = json.loads(stripped)
+    except ValueError:
+        return body
+    strings = []
+
+    def walk(value):
+        if isinstance(value, str):
+            strings.append(value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(data)
+    return "\n".join(strings)
+
+
+def lndi_page_urls(page):
+    """Where page N of the index can be read, in the order to try them: the
+    table's own paging address (what the page's links point to), then the
+    page itself with ?page=N."""
+    return [
+        (LNDI_AJAX_URL.format(page=page),
+         {"X-Requested-With": "XMLHttpRequest", "Referer": LNDI_VIEW_URL,
+          "Accept": "text/html, application/json;q=0.9, */*;q=0.8"}),
+        (f"{LNDI_VIEW_URL}?page={page}", {}),
+    ]
+
+
+def fetch_lndi_page(page, cache_dir, delay):
+    """(HTML of index page N, the address it came from). Tries each address
+    until one holds the drug table; returns the last answer otherwise."""
+    cache_path = os.path.join(cache_dir, f"lndi_{page}.html")
     if os.path.exists(cache_path):
         with open(cache_path, encoding="utf-8", errors="replace") as handle:
-            return handle.read()
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=90) as response:
-        body = response.read().decode("utf-8", errors="replace")
-    # Only pages with the drug table are cached, so a block or error page is
-    # not reused by later local runs.
-    if parse_lndi_page(body):
-        with open(cache_path, "w", encoding="utf-8") as handle:
-            handle.write(body)
-    time.sleep(delay)
-    return body
+            return handle.read(), cache_path
+    body, url, errors = "", "", []
+    for url, headers in lndi_page_urls(page):
+        try:
+            body = page_html(http_text(url, headers))
+        except Exception as error:  # urllib raises several types for network errors
+            errors.append(f"{url}: {error}")
+            body = ""
+            continue
+        finally:
+            time.sleep(delay)
+        if parse_lndi_page(body):
+            # Only pages with the drug table are cached, so a block or error
+            # page is not reused by later local runs.
+            with open(cache_path, "w", encoding="utf-8") as handle:
+                handle.write(body)
+            return body, url
+    if not body and errors:
+        raise OSError("; ".join(errors))
+    return body, url
 
 
-CELL = re.compile(r'<td[^>]*>\s*<a[^>]*class="drugLink"[^>]*>(.*?)</a>\s*</td>', re.S)
-ROW = re.compile(r"<tr>(.*?)</tr>", re.S)
+ROW = re.compile(r"<tr\b([^>]*)>(.*?)</tr>", re.S | re.I)
+CELL = re.compile(r"<td\b[^>]*>(.*?)</td>", re.S | re.I)
+DRUG_ID = re.compile(r'data-drug-id="(\d+)"')
+
+
+def cell_text(raw):
+    return " ".join(html.unescape(re.sub(r"<!--.*?-->|<[^>]+>", " ", raw, flags=re.S)).split())
 
 
 def parse_lndi_page(body):
+    """Drug rows of an index page. A row has 7 cells: ATC, name, B/G,
+    ingredients ("Paracetamol - 500mg, ..."), dosage, form and price
+    ("470,345 ل.ل", or empty). Both the 2026-12 page and the older one have
+    this layout; header rows and the details window's table are skipped."""
     rows = []
-    for row_html in ROW.findall(body):
-        cells = [html.unescape(re.sub(r"<!--.*?-->|<[^>]+>", "", c)).strip() for c in CELL.findall(row_html)]
+    for attributes, row_html in ROW.findall(body):
+        cells = [cell_text(c) for c in CELL.findall(row_html)]
         if len(cells) != 7:
             continue
         atc, name, brand_generic, ingredients, dosage, form, price = cells
+        if not name:
+            continue
         price_digits = re.sub(r"[^0-9]", "", price)
+        drug_id = DRUG_ID.search(attributes)
         rows.append({
+            "lndi_id": drug_id[1] if drug_id else "",
             "atc": atc,
             "name": name,
             "brand_generic": brand_generic,
@@ -107,7 +184,10 @@ def parse_lndi_page(body):
 
 
 def last_page(body):
-    pages = [int(p) for p in re.findall(r"/page:(\d+)/", body)]
+    """Highest page number the paging links point to (?page=N, or the old
+    /page:N/)."""
+    pages = [int(p) for p in re.findall(r"[?&;]page=(\d+)|/page:(\d+)/", body) for p in p if p]
+    pages = [p for p in pages if p <= MAX_LNDI_PAGES]
     return max(pages) if pages else 1
 
 
@@ -134,29 +214,70 @@ def describe_page(body):
             f"text starts {text[:200]!r}")
 
 
+def set_output(**values):
+    """Passes results to later GitHub Actions steps (run by update_moph_dataset.py)."""
+    target = os.environ.get("GITHUB_OUTPUT")
+    if target:
+        with open(target, "a", encoding="utf-8") as handle:
+            for key, value in values.items():
+                handle.write(f"{key}={value}\n")
+
+
 def load_lndi(cache_dir, delay):
-    """LNDI rows, or [] when the pages no longer hold the drug table."""
+    """(LNDI rows, status). Status is "ok", "partial" (some pages could not be
+    read; their drugs fall back to the previous list) or "unreadable" (rows is
+    then [])."""
     os.makedirs(cache_dir, exist_ok=True)
-    url = LNDI_PAGE_URL.format(page=1)
     try:
-        first = fetch(url, os.path.join(cache_dir, "lndi_1.html"), delay)
-    except Exception as error:  # urllib raises several types for network errors
-        print(f"::warning::Could not read the MOPH drug index (LNDI) at {url}: {error}. "
-              "Ingredients are carried over from the previous list.", file=sys.stderr)
-        return []
+        first, url = fetch_lndi_page(1, cache_dir, delay)
+    except Exception as error:
+        print(f"::warning::Could not read the MOPH drug index (LNDI) at {LNDI_AJAX_URL.format(page=1)}: "
+              f"{error}. Ingredients are carried over from the previous list.", file=sys.stderr)
+        return [], "unreadable"
     rows = parse_lndi_page(first)
     if not rows:
-        print(f"::warning::The MOPH drug index (LNDI) page {url} has no drug table the script can read "
-              f"({describe_page(first)}). MOPH changed the page or turned the request away; update "
-              "parse_lndi_page() in tools/build_medicine_dataset.py. Ingredients are carried over from "
-              "the previous list, so new registrations get none until then.", file=sys.stderr)
-        return []
+        print(f"::warning::The MOPH drug index (LNDI) page {url or LNDI_VIEW_URL} has no drug table the "
+              f"script can read ({describe_page(first)}). MOPH changed the page or turned the request away; "
+              "update parse_lndi_page() and LNDI_AJAX_URL in tools/build_medicine_dataset.py. Ingredients are "
+              "carried over from the previous list, so new registrations get none until then.", file=sys.stderr)
+        return [], "unreadable"
     total = last_page(first)
+    print(f"LNDI page 1/{total}: {len(rows)} rows ({url})", file=sys.stderr)
+    missing = []
     for page in range(2, total + 1):
-        body = fetch(LNDI_PAGE_URL.format(page=page), os.path.join(cache_dir, f"lndi_{page}.html"), delay)
-        rows.extend(parse_lndi_page(body))
-        print(f"LNDI page {page}/{total}: {len(rows)} rows", file=sys.stderr)
-    return rows
+        try:
+            body, _ = fetch_lndi_page(page, cache_dir, delay)
+        except Exception as error:
+            body = ""
+            print(f"LNDI page {page} failed: {error}", file=sys.stderr)
+        page_rows = parse_lndi_page(body)
+        if not page_rows:
+            # One more try after a pause: a busy server, not a changed page.
+            time.sleep(max(delay, 1.0) * 5)
+            try:
+                body, _ = fetch_lndi_page(page, cache_dir, delay)
+            except Exception:
+                body = ""
+            page_rows = parse_lndi_page(body)
+        if not page_rows:
+            missing.append(page)
+        rows.extend(page_rows)
+        if page % 25 == 0 or page == total:
+            print(f"LNDI page {page}/{total}: {len(rows)} rows", file=sys.stderr)
+
+    # The same drug can show on two pages if the list shifts while it is read.
+    seen, unique = set(), []
+    for row in rows:
+        key = row["lndi_id"] or (row["atc"], row["name"], row["ingredients"], row["dosage"], row["form"], row["price"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    if missing:
+        print(f"::warning::{len(missing)} of {total} MOPH drug index (LNDI) pages could not be read "
+              f"(pages {', '.join(map(str, missing[:20]))}{'…' if len(missing) > 20 else ''}). Their drugs keep "
+              "the previous list's ingredients.", file=sys.stderr)
+        return unique, "partial"
+    return unique, "ok"
 
 
 REQUIRED_COLUMNS = ("Code", "Brand name", "Public Price LL")
@@ -238,7 +359,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--xls", required=True)
     parser.add_argument("--cache-dir", default=".moph_cache")
-    parser.add_argument("--delay", type=float, default=2.0)
+    parser.add_argument("--delay", type=float, default=1.0)
     parser.add_argument("--output", default=OUTPUT)
     parser.add_argument("--previous", default=OUTPUT,
                         help="last list, whose ingredients fill rows the LNDI does not match")
@@ -253,13 +374,10 @@ def main():
             "MOPH changed the sheet layout: update build_medicine_dataset.py."
         )
 
-    lndi = load_lndi(args.cache_dir, args.delay)
+    lndi, lndi_status = load_lndi(args.cache_dir, args.delay)
     previous = load_previous(args.previous)
-    # In GitHub Actions (run by update_moph_dataset.py), lets the workflow
-    # flag the run after the new prices are published.
-    if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-            handle.write(f"lndi_rows={len(lndi)}\n")
+    # Lets the workflow flag the run after the new prices are published.
+    set_output(lndi_rows=len(lndi), lndi_status=lndi_status)
     by_price, by_strength, by_brand = {}, {}, {}
     for row in lndi:
         brand = norm(row["name"])

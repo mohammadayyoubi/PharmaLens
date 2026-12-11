@@ -2,12 +2,17 @@
 #
 # Every 6 hours: look for a newer "Drugs Public Price List" sheet on the MOPH
 # website, rebuild assets/medicines/lebanon_medicine_prices.csv (+ .json
-# manifest) and commit it. Installed apps download the published copy when
+# manifest) and commit it. Once a day (01:47 UTC) the run also re-reads the
+# MOPH drug index (ingredients, ATC; ~375 pages) with --refresh-index and
+# publishes the list if any medicine was added, removed or changed, even
+# when the price sheet is the same. Every rebuild lists those changes in
+# the run summary and their counts in the commit message. Installed apps download the published copy when
 # they are online (see MophMedicineService), so prices change on phones
 # without an app release.
 #
 # Run it by hand from the Actions tab ("Run workflow"); tick "force" to
-# rebuild even when MOPH has not published a new sheet, and "allow price
+# rebuild even when MOPH has not published a new sheet, "refresh index" to
+# check the drug index now, and "allow price
 # jumps" when MOPH really repriced most medicines at once (the run refuses
 # such a list otherwise, in case the sheet is broken).
 #
@@ -22,10 +27,16 @@ name: Update MOPH medicine prices
 on:
   schedule:
     - cron: "17 */6 * * *"
+    # Daily drug index check; the cron text is matched in the update step.
+    - cron: "47 1 * * *"
   workflow_dispatch:
     inputs:
       force:
         description: Rebuild even if the MOPH sheet did not change
+        type: boolean
+        default: false
+      refresh_index:
+        description: Re-read the MOPH drug index and publish any changed medicines
         type: boolean
         default: false
       allow_price_jumps:
@@ -43,7 +54,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -62,6 +73,7 @@ jobs:
         run: >-
           python tools/update_moph_dataset.py
           ${{ inputs.force && '--force' || '' }}
+          ${{ (inputs.refresh_index || github.event.schedule == '47 1 * * *') && '--refresh-index' || '' }}
           ${{ inputs.allow_price_jumps && '--allow-price-jumps' || '' }}
 
       - name: Commit the new list
