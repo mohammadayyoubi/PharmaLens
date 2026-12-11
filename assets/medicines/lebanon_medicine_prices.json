@@ -1,14 +1,10 @@
 {
-  "version": "2026-12-03_WebMarketed20261203_65f2a112",
-  "list_date": "2026-12-03",
-  "published": "2026-12-03",
-  "rows": 5752,
-  "with_ingredients": 5722,
-  "sha256": "65f2a112d4f0b777851ac4b7ed1ca67834c32f4852cf4f1bfe920f5db65fc5a3",
-  "generated_at": "2026-12-04T07:57:09+00:00",
-  "source_file": "WebMarketed20261203-.xls",
-  "source_url": "https://www.moph.gov.lb/userfiles/files/HealthCareSystem/Pharmaceuticals/DrugsPublicPriceList/3-12-2026/WebMarketed20261203-.xls",
-  "source_sha256": "14fafb2a2c7cbba30116b4a38414505e61c5367eb2325a956aafb4dd9f9fabba",
-  "source_last_modified": "2026-12-03T16:20:23+00:00",
-  "source_size": 3042816
+  "version": "2026-12-11_moph-index_b795718a",
+  "list_date": "2026-12-11",
+  "published": "2026-12-11",
+  "rows": 5739,
+  "with_ingredients": 5739,
+  "sha256": "b795718a95d64273e82ee5de363315218941a4f74d26b0625c4dab55486ba699",
+  "generated_at": "2026-12-11T23:28:40+00:00",
+  "source_url": "https://www.moph.gov.lb/view/20121/%D8%A7%D9%84%D8%AF%D9%84%D9%8A%D9%84-%D8%A7%D9%84%D9%88%D8%B7%D9%86%D9%8A-%D9%84%D9%84%D8%A3%D8%AF%D9%88%D9%8A%D8%A9-%D8%A7%D9%84%D9%85%D8%B3%D8%AC%D9%91%D9%84%D8%A9-%D9%81%D9%8A-%D9%84%D8%A8%D9%86%D8%A7%D9%86-20000"
 }
