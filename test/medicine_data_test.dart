@@ -50,6 +50,24 @@ void main() {
       expect(dataset.medicines.first.atcCode, 'N02BE01');
     });
 
+    test('reads the list built from the MOPH drug index page (2026-12)', () {
+      // Medicines new on the page have no MOPH code, pack or company yet: their
+      // id is "L" plus the page's drug id. lndi_id is a column the app ignores.
+      const csv = 'medicine_id,registration_number,brand_name,generic_name,active_ingredients,atc_code,'
+          'brand_generic,strength,form,pack,company,agent,country,official_price_lbp,currency,last_updated,lndi_id\n'
+          '7310,97228/12,FOSEAL-800,Sevelamer HCl,Sevelamer HCl,V03AE02,G,800mg,"Tablet, film coated",10,'
+          'Emcure,MPC,India,470345,LBP,2026-12-12,5719\n'
+          'L6001,,NEWDRUG,Newcillin,Newcillin,J01CA99,B,10mg,Tablet,,,,,90000,LBP,2026-12-12,6001\n';
+
+      final dataset = parseMophDataset(csv);
+
+      expect(dataset.medicines.map((m) => m.medicineId), <String>['7310', 'L6001']);
+      expect(dataset.listDate, '2026-12-12');
+      expect(dataset.medicines.first.dosageForm, 'Tablet, film coated');
+      expect(dataset.medicines.last.activeIngredients, <String>['Newcillin']);
+      expect(dataset.medicines.last.priceLbp, 90000);
+    });
+
     test('rejects files that are not a medicine list', () {
       expect(parseMophDataset('<html><body>Not found</body></html>').medicines, isEmpty);
       expect(parseMophDataset('').medicines, isEmpty);

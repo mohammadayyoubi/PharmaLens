@@ -1,20 +1,19 @@
-# Keeps the MOPH medicine price list current without manual downloads.
+# Keeps the MOPH medicine list current without manual downloads.
 #
-# Every 6 hours: look for a newer "Drugs Public Price List" sheet on the MOPH
-# website, rebuild assets/medicines/lebanon_medicine_prices.csv (+ .json
-# manifest) and commit it. Installed apps download the published copy when
-# they are online (see MophMedicineService), so prices change on phones
-# without an app release.
+# Every 6 hours: read the MOPH drug index page (medicines, prices and
+# ingredients; ~375 pages of 16), rebuild
+# assets/medicines/lebanon_medicine_prices.csv (+ .json manifest) and commit it
+# if any medicine was added, removed, repriced or changed. Installed apps
+# download the published copy when they are online (see MophMedicineService),
+# so prices change on phones without an app release. The run summary lists
+# what changed, and the commit message gives the counts.
 #
-# Run it by hand from the Actions tab ("Run workflow"); tick "force" to
-# rebuild even when MOPH has not published a new sheet, and "allow price
+# Run it by hand from the Actions tab ("Run workflow"); tick "allow price
 # jumps" when MOPH really repriced most medicines at once (the run refuses
-# such a list otherwise, in case the sheet is broken).
+# such a list otherwise, in case the page was misread).
 #
-# A failed run means a new list could not be published (the MOPH page or
-# sheet changed in a way the script does not understand), or that it was
-# published but the MOPH drug index could not be read for ingredients (the
-# "Flag an unreadable drug index" step); its log says why.
+# A failed run means the list was not changed: the MOPH page could not be
+# read completely, or the new list failed a sanity check. Its log says why.
 # GitHub emails failed scheduled runs to whoever last edited this file.
 
 name: Update MOPH medicine prices
@@ -24,10 +23,6 @@ on:
     - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
-      force:
-        description: Rebuild even if the MOPH sheet did not change
-        type: boolean
-        default: false
       allow_price_jumps:
         description: Accept a list where many prices changed more than threefold
         type: boolean
@@ -43,7 +38,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -51,17 +46,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install xlrd==2.0.2 openpyxl==3.1.5
-
-      - name: Test sheet detection
+      - name: Test the list builder
         run: python tools/test_update_moph_dataset.py
 
-      - name: Check MOPH and rebuild the list
+      - name: Read MOPH and rebuild the list
         id: update
         run: >-
           python tools/update_moph_dataset.py
-          ${{ inputs.force && '--force' || '' }}
           ${{ inputs.allow_price_jumps && '--allow-price-jumps' || '' }}
 
       - name: Commit the new list
@@ -98,14 +89,3 @@ jobs:
           git add lebanon_medicine_prices.csv lebanon_medicine_prices.json
           git commit -m "${{ steps.update.outputs.message }}" || exit 0
           git push
-
-      # The prices above were published with the previous list's ingredients
-      # because the MOPH drug index (LNDI) could not be read. Fail the run
-      # (GitHub emails the maintainer) so parse_lndi_page() gets fixed before
-      # new registrations pile up without ingredients. The step log above
-      # says what the LNDI page returned.
-      - name: Flag an unreadable drug index
-        if: steps.update.outputs.lndi_rows == '0'
-        run: |
-          echo "::error::The MOPH drug index (LNDI) could not be read. New prices were published with the previous list's ingredients; see the warning in 'Check MOPH and rebuild the list' and update parse_lndi_page() in tools/build_medicine_dataset.py."
-          exit 1

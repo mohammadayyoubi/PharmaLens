@@ -36,12 +36,15 @@ class MophMedicineService {
   static const String _assetManifestPath = 'assets/medicines/lebanon_medicine_prices.json';
   static const String _fileName = 'lebanon_medicine_prices.csv';
 
-  /// MOPH Official Public Price List URL
-  static const String mophPublicUrl = 'https://www.moph.gov.lb/en/Pages/3/3101/drugs-public-price-list';
+  /// The MOPH page the list comes from: the national index of medicines registered in
+  /// Lebanon, with each medicine's ingredients, form and public price (it replaced the
+  /// Drugs Public Price List spreadsheet in December 2026).
+  static const String mophPublicUrl =
+      'https://www.moph.gov.lb/view/20121/%D8%A7%D9%84%D8%AF%D9%84%D9%8A%D9%84-%D8%A7%D9%84%D9%88%D8%B7%D9%86%D9%8A-%D9%84%D9%84%D8%A3%D8%AF%D9%88%D9%8A%D8%A9-%D8%A7%D9%84%D9%85%D8%B3%D8%AC%D9%91%D9%84%D8%A9-%D9%81%D9%8A-%D9%84%D8%A8%D9%86%D8%A7%D9%86-20000';
 
   /// Folder URL where the GitHub workflow (.github/workflows/update-moph-prices.yml)
   /// publishes lebanon_medicine_prices.csv and its .json manifest every time
-  /// MOPH releases a new sheet. Override with
+  /// the MOPH list changes. Override with
   /// --dart-define=MOPH_DATA_BASE_URL=...; an empty value turns updates off.
   static const String dataBaseUrl = String.fromEnvironment(
     'MOPH_DATA_BASE_URL',
