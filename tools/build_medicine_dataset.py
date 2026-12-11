@@ -9,13 +9,20 @@ Sources (both published by the Lebanese Ministry of Public Health):
      https://www.moph.gov.lb/en/Drugs/index/3/4848/lebanon-national-drug-index-lndi-
 
 The two are joined on (normalized brand name, public price), falling back to
-(brand, strength) and then brand alone when that is unambiguous. Rows that
-cannot be joined keep their price-list data with empty ingredients.
+(brand, strength) and then brand alone when that is unambiguous. A row the
+LNDI does not match keeps the ingredients the previous list (--previous, the
+committed CSV by default) had for the same MOPH code, brand and strength;
+those came from the LNDI too. Rows that still cannot be joined keep their
+price-list data with empty ingredients.
+
+If the LNDI pages come back without the drug table (MOPH changed the page or
+turned the request away), the build goes on with the previous list's
+ingredients and prints a ::warning:: saying what the page returned.
 
 Usage:
   pip install xlrd openpyxl
   python tools/build_medicine_dataset.py --xls path/to/WebMarketed.xls \
-      [--cache-dir .moph_cache] [--delay 2.0]
+      [--cache-dir .moph_cache] [--delay 2.0] [--previous old.csv]
 
 The LNDI pages are cached in --cache-dir so re-runs do not hit the MOPH
 server again. Keep --delay polite; the script fetches ~60 pages.
@@ -37,6 +44,11 @@ LNDI_PAGE_URL = "https://www.moph.gov.lb/en/Drugs/index/3/4848/page:{page}/limit
 PRICE_LIST_URL = "https://www.moph.gov.lb/en/Pages/3/3101/drugs-public-price-list"
 LNDI_URL = "https://www.moph.gov.lb/en/Drugs/index/3/4848/lebanon-national-drug-index-lndi-"
 OUTPUT = os.path.join(os.path.dirname(__file__), "..", "assets", "medicines", "lebanon_medicine_prices.csv")
+# The same browser-like agent update_moph_dataset.py uses for the price list,
+# which the MOPH server accepts.
+USER_AGENT = "Mozilla/5.0 (PharmaLens dataset builder)"
+# Columns that come from the LNDI and can be carried over from the last list.
+LNDI_COLUMNS = ("generic_name", "active_ingredients", "atc_code", "brand_generic")
 
 COLUMNS = [
     "medicine_id", "registration_number", "brand_name", "generic_name",
@@ -58,11 +70,14 @@ def fetch(url, cache_path, delay):
     if os.path.exists(cache_path):
         with open(cache_path, encoding="utf-8", errors="replace") as handle:
             return handle.read()
-    request = urllib.request.Request(url, headers={"User-Agent": "PharmaLens dataset builder"})
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=90) as response:
         body = response.read().decode("utf-8", errors="replace")
-    with open(cache_path, "w", encoding="utf-8") as handle:
-        handle.write(body)
+    # Only pages with the drug table are cached, so a block or error page is
+    # not reused by later local runs.
+    if parse_lndi_page(body):
+        with open(cache_path, "w", encoding="utf-8") as handle:
+            handle.write(body)
     time.sleep(delay)
     return body
 
@@ -110,11 +125,33 @@ def split_ingredients(text):
     return names
 
 
+def describe_page(body):
+    """A short, printable account of a page, for the log."""
+    title = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    text = " ".join(html.unescape(re.sub(r"<script.*?</script>|<style.*?</style>|<[^>]+>", " ", body,
+                                         flags=re.I | re.S)).split())
+    return (f"{len(body)} characters, title {one_line(title[1]) if title else 'none'!r}, "
+            f"text starts {text[:200]!r}")
+
+
 def load_lndi(cache_dir, delay):
+    """LNDI rows, or [] when the pages no longer hold the drug table."""
     os.makedirs(cache_dir, exist_ok=True)
-    first = fetch(LNDI_PAGE_URL.format(page=1), os.path.join(cache_dir, "lndi_1.html"), delay)
-    total = last_page(first)
+    url = LNDI_PAGE_URL.format(page=1)
+    try:
+        first = fetch(url, os.path.join(cache_dir, "lndi_1.html"), delay)
+    except Exception as error:  # urllib raises several types for network errors
+        print(f"::warning::Could not read the MOPH drug index (LNDI) at {url}: {error}. "
+              "Ingredients are carried over from the previous list.", file=sys.stderr)
+        return []
     rows = parse_lndi_page(first)
+    if not rows:
+        print(f"::warning::The MOPH drug index (LNDI) page {url} has no drug table the script can read "
+              f"({describe_page(first)}). MOPH changed the page or turned the request away; update "
+              "parse_lndi_page() in tools/build_medicine_dataset.py. Ingredients are carried over from "
+              "the previous list, so new registrations get none until then.", file=sys.stderr)
+        return []
+    total = last_page(first)
     for page in range(2, total + 1):
         body = fetch(LNDI_PAGE_URL.format(page=page), os.path.join(cache_dir, f"lndi_{page}.html"), delay)
         rows.extend(parse_lndi_page(body))
@@ -123,6 +160,33 @@ def load_lndi(cache_dir, delay):
 
 
 REQUIRED_COLUMNS = ("Code", "Brand name", "Public Price LL")
+
+
+def load_previous(path):
+    """The last list's rows by MOPH code, or {} when there is none."""
+    try:
+        with open(path, encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+    except OSError:
+        return {}
+    previous = {}
+    for row in rows:
+        if row.get("medicine_id") and row.get("active_ingredients"):
+            previous.setdefault(row["medicine_id"], row)
+    return previous
+
+
+def carry_over(row, previous):
+    """Copies the LNDI columns from the last list's row for the same product.
+    The code, brand and strength must all match, so a code MOPH reused for
+    another product never gets the old product's ingredients."""
+    old = previous.get(row["medicine_id"])
+    if (old is None or norm(old.get("brand_name")) != norm(row["brand_name"])
+            or norm(old.get("strength")) != norm(row["strength"])):
+        return False
+    for column in LNDI_COLUMNS:
+        row[column] = old.get(column, "")
+    return True
 
 
 def read_sheet(path):
@@ -176,6 +240,8 @@ def main():
     parser.add_argument("--cache-dir", default=".moph_cache")
     parser.add_argument("--delay", type=float, default=2.0)
     parser.add_argument("--output", default=OUTPUT)
+    parser.add_argument("--previous", default=OUTPUT,
+                        help="last list, whose ingredients fill rows the LNDI does not match")
     args = parser.parse_args()
 
     header, data_rows, to_date = read_sheet(args.xls)
@@ -188,6 +254,12 @@ def main():
         )
 
     lndi = load_lndi(args.cache_dir, args.delay)
+    previous = load_previous(args.previous)
+    # In GitHub Actions (run by update_moph_dataset.py), lets the workflow
+    # flag the run after the new prices are published.
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+            handle.write(f"lndi_rows={len(lndi)}\n")
     by_price, by_strength, by_brand = {}, {}, {}
     for row in lndi:
         brand = norm(row["name"])
@@ -201,7 +273,7 @@ def main():
         ingredient_sets = {tuple(split_ingredients(c["ingredients"])) for c in candidates}
         return candidates[0] if len(ingredient_sets) == 1 else None
 
-    output_rows, joined = [], 0
+    output_rows, joined, carried = [], 0, 0
     for values in data_rows:
         values = list(values) + [""] * (len(header) - len(values))
 
@@ -234,7 +306,7 @@ def main():
         updated = to_date(values[col["Exch_Dates"]]) if "Exch_Dates" in col else ""
         form = get("Form") or (match["form"] if match else "")
 
-        output_rows.append({
+        row = {
             "medicine_id": get("Code"),
             "registration_number": get("Registration number"),
             "brand_name": brand,
@@ -252,7 +324,10 @@ def main():
             "official_price_lbp": price if price is not None else "",
             "currency": "LBP",
             "last_updated": updated,
-        })
+        }
+        if match is None and carry_over(row, previous):
+            carried += 1
+        output_rows.append(row)
 
     dates = [row["last_updated"] for row in output_rows if row["last_updated"]]
     if dates:
@@ -267,7 +342,8 @@ def main():
         writer.writeheader()
         writer.writerows(output_rows)
 
-    print(f"Wrote {len(output_rows)} medicines ({joined} with ingredients) to {args.output}", file=sys.stderr)
+    print(f"Wrote {len(output_rows)} medicines ({joined + carried} with ingredients: {joined} from the LNDI, "
+          f"{carried} carried over from the previous list) to {args.output}", file=sys.stderr)
 
 
 if __name__ == "__main__":

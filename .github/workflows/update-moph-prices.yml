@@ -12,7 +12,9 @@
 # such a list otherwise, in case the sheet is broken).
 #
 # A failed run means a new list could not be published (the MOPH page or
-# sheet changed in a way the script does not understand); its log says why.
+# sheet changed in a way the script does not understand), or that it was
+# published but the MOPH drug index could not be read for ingredients (the
+# "Flag an unreadable drug index" step); its log says why.
 # GitHub emails failed scheduled runs to whoever last edited this file.
 
 name: Update MOPH medicine prices
@@ -96,3 +98,14 @@ jobs:
           git add lebanon_medicine_prices.csv lebanon_medicine_prices.json
           git commit -m "${{ steps.update.outputs.message }}" || exit 0
           git push
+
+      # The prices above were published with the previous list's ingredients
+      # because the MOPH drug index (LNDI) could not be read. Fail the run
+      # (GitHub emails the maintainer) so parse_lndi_page() gets fixed before
+      # new registrations pile up without ingredients. The step log above
+      # says what the LNDI page returned.
+      - name: Flag an unreadable drug index
+        if: steps.update.outputs.lndi_rows == '0'
+        run: |
+          echo "::error::The MOPH drug index (LNDI) could not be read. New prices were published with the previous list's ingredients; see the warning in 'Check MOPH and rebuild the list' and update parse_lndi_page() in tools/build_medicine_dataset.py."
+          exit 1
