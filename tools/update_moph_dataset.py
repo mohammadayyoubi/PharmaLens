@@ -378,7 +378,7 @@ def main():
         subprocess.run(
             [sys.executable, os.path.join(ROOT, "tools", "build_medicine_dataset.py"),
              "--xls", sheet_path, "--cache-dir", os.path.join(work, "lndi"),
-             "--delay", str(args.delay), "--output", new_csv],
+             "--delay", str(args.delay), "--output", new_csv, "--previous", CSV_PATH],
             check=True,
         )
 

@@ -1,4 +1,6 @@
-"""Offline tests for how update_moph_dataset.py finds the newest MOPH sheet.
+"""Offline tests for how update_moph_dataset.py finds the newest MOPH sheet,
+and for how build_medicine_dataset.py copes when the MOPH drug index (LNDI)
+cannot be read.
 
   python tools/test_update_moph_dataset.py
 
@@ -6,12 +8,18 @@ MOPH names its files by hand; every case below is a naming it has used or
 plausibly could. The workflow runs these before each update.
 """
 
+import contextlib
+import csv
 import datetime
+import io
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import build_medicine_dataset as builder  # noqa: E402
 import update_moph_dataset as updater  # noqa: E402
 
 TODAY = datetime.date(2026, 12, 20)
@@ -158,6 +166,80 @@ class FindSheetTest(unittest.TestCase):
     def test_dated_links_need_no_head_request_except_the_chosen_one(self):
         sheet = find(OCTOBER)
         self.assertEqual(len(sheet["asked"]), 1)
+
+
+def lndi_row(code, brand, strength, ingredients="Paracetamol", atc="N02BE01"):
+    return {
+        "medicine_id": code, "registration_number": "", "brand_name": brand,
+        "generic_name": ingredients, "active_ingredients": ingredients, "atc_code": atc,
+        "brand_generic": "B", "strength": strength, "form": "Tablet", "pack": "20",
+        "company": "", "agent": "", "country": "", "official_price_lbp": "100000",
+        "currency": "LBP", "last_updated": "2026-12-03",
+    }
+
+
+LNDI_TABLE = (
+    "<table><tr>" + "".join(
+        f'<td><a class="drugLink" href="#">{cell}</a></td>'
+        for cell in ("N02BE01", "PANADOL", "B", "Paracetamol - 500mg", "500mg", "Tablet", "150,000")
+    ) + "</tr></table>"
+)
+
+
+class LndiFallbackTest(unittest.TestCase):
+    """2026-12-08: the LNDI pages stopped holding the drug table, every rebuilt
+    medicine lost its ingredients and every update was rejected."""
+
+    def test_page_with_the_table_is_parsed(self):
+        rows = builder.parse_lndi_page(LNDI_TABLE)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["price"], 150000)
+
+    def test_page_without_the_table_gives_no_rows_and_a_warning(self):
+        page = "<html><head><title>Request Rejected</title></head><body>Blocked</body></html>"
+        log = io.StringIO()
+        with tempfile.TemporaryDirectory() as cache, mock.patch.object(builder, "fetch", return_value=page), \
+                contextlib.redirect_stderr(log):
+            self.assertEqual(builder.load_lndi(cache, 0), [])
+        self.assertIn("::warning::", log.getvalue())
+        self.assertIn("Request Rejected", log.getvalue())
+
+    def test_ingredients_carry_over_for_the_same_product(self):
+        previous = {"1": lndi_row("1", "PANADOL", "500mg")}
+        row = lndi_row("1", "Panadol", "500 mg", ingredients="", atc="")
+        self.assertTrue(builder.carry_over(row, previous))
+        self.assertEqual(row["active_ingredients"], "Paracetamol")
+        self.assertEqual(row["atc_code"], "N02BE01")
+
+    def test_a_reused_code_never_gets_another_products_ingredients(self):
+        previous = {"1": lndi_row("1", "PANADOL", "500mg")}
+        for brand, strength in (("ADOL", "500mg"), ("PANADOL", "1g")):
+            row = lndi_row("1", brand, strength, ingredients="", atc="")
+            self.assertFalse(builder.carry_over(row, previous))
+            self.assertEqual(row["active_ingredients"], "")
+
+    def test_build_without_the_lndi_keeps_the_previous_ingredients(self):
+        header = ["Code", "Brand name", "Strength", "Public Price LL"]
+        sheet = [[1, "PANADOL", "500mg", 160000], [2, "NEWDRUG", "10mg", 90000]]
+        with tempfile.TemporaryDirectory() as work:
+            previous = os.path.join(work, "old.csv")
+            output = os.path.join(work, "new.csv")
+            with open(previous, "w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=builder.COLUMNS, lineterminator="\n")
+                writer.writeheader()
+                writer.writerow(lndi_row("1", "PANADOL", "500mg"))
+            argv = ["build", "--xls", "x.xls", "--previous", previous, "--output", output]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(builder, "read_sheet", return_value=(header, sheet, lambda value: "")), \
+                    mock.patch.object(builder, "load_lndi", return_value=[]), \
+                    mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                builder.main()
+            with open(output, encoding="utf-8", newline="") as handle:
+                rows = {row["medicine_id"]: row for row in csv.DictReader(handle)}
+        self.assertEqual(rows["1"]["active_ingredients"], "Paracetamol")
+        self.assertEqual(rows["1"]["official_price_lbp"], "160000")
+        self.assertEqual(rows["2"]["active_ingredients"], "")
 
 
 if __name__ == "__main__":
