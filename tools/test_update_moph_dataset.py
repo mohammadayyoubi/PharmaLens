@@ -254,10 +254,35 @@ class BuildRowsTest(unittest.TestCase):
                              [lndi_row("1", "ADOL", "500mg", price="100000")])
         self.assertEqual(rows["ADOL 120000"]["medicine_id"], "L9")
 
-    def test_the_page_id_wins_once_the_list_has_it(self):
+    def test_the_page_id_keeps_the_code_through_a_repricing(self):
         old = dict(lndi_row("1", "PANADOL", "500mg"), lndi_id="5719")
-        rows, _ = self.build([drug("5719", "PANADOL EXTRA", "500mg", 150000)], [old])
-        self.assertEqual(rows["PANADOL EXTRA 150000"]["medicine_id"], "1")
+        rows, _ = self.build([drug("5719", "PANADOL", "650mg", 450000)], [old])
+        self.assertEqual(rows["PANADOL 450000"]["medicine_id"], "1")
+
+    def test_an_id_that_now_names_another_drug_is_not_trusted(self):
+        old = dict(lndi_row("1", "PANADOL", "500mg"), lndi_id="5719")
+        rows, _ = self.build([drug("5719", "ADOL", "500mg", 150000), drug("5720", "PANADOL", "500mg", 100000)], [old])
+        self.assertEqual(rows["PANADOL 100000"]["medicine_id"], "1")
+        self.assertEqual(rows["ADOL 150000"]["medicine_id"], "L5719")
+
+    def test_a_renumbered_index_is_matched_by_name_and_price(self):
+        # 2026-12-14: MOPH added drugs in the middle of its table, and every
+        # drug after them moved to the next id. Two packs of one brand that
+        # swap numbers look alike, so no id is trusted once many have moved.
+        previous, drugs = [], []
+        for n in range(40):
+            for pack, price in ((10, 100000 + n), (30, 900000 + n)):
+                previous.append(dict(lndi_row(f"{n}-{pack}", f"BRAND{n}", "5mg", price=str(price), pack=str(pack)),
+                                     lndi_id=str(len(previous) + 1)))
+        page = [("NEWBRAND", 500000)] + [(r["brand_name"], int(r["official_price_lbp"])) for r in previous]
+        drugs = [drug(str(i), name, "5mg", price) for i, (name, price) in enumerate(page, 1)]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rows, counts = self.build(drugs, previous)
+        self.assertIn("renumbered", err.getvalue())
+        for row in previous:
+            got = rows[f"{row['brand_name']} {row['official_price_lbp']}"]
+            self.assertEqual((got["medicine_id"], got["pack"]), (row["medicine_id"], row["pack"]))
+        self.assertEqual((counts["new"], rows["NEWBRAND 500000"]["medicine_id"]), (1, "L1"))
 
     def test_drugs_without_a_price_are_left_out(self):
         rows, counts = self.build([drug("1", "A", "1mg", None), drug("2", "B", "1mg", 5000)], [])
@@ -326,6 +351,15 @@ class UpdateTest(unittest.TestCase):
         self.assertGreater(manifest["published"], "2026-12-03")
         self.assertTrue(manifest["version"].startswith(manifest["published"] + "_moph-index_"))
         self.assertEqual(manifest["source_url"], builder.LNDI_VIEW_URL)
+
+    def test_a_price_jump_names_examples(self):
+        new = self.rows(1200)
+        for row in new[:300]:
+            row["official_price_lbp"] = "900000"
+        with self.assertRaises(SystemExit) as caught:
+            self.run_update(self.rows(1200), new, {"version": "v1", "rows": 1200})
+        self.assertIn("300 of 1200 prices changed more than threefold, e.g. 0 DRUG0 100,000 -> 900,000",
+                      str(caught.exception))
 
     def test_a_list_that_lost_many_medicines_is_rejected(self):
         with self.assertRaises(SystemExit):

@@ -78,12 +78,14 @@ def summarize(csv_path):
 
 def price_problems(old_path, new_path):
     """A column shift or a broken sheet shows up as many prices changing by a
-    large factor at once. Real repricings move a minority of products."""
+    large factor at once. Real repricings move a minority of products. The
+    message names a few, so the log shows whether MOPH repriced or the list
+    was misread (another drug's price under a code)."""
     def prices(path):
         try:
             with open(path, encoding="utf-8", newline="") as handle:
                 return {
-                    row["medicine_id"]: float(row["official_price_lbp"])
+                    row["medicine_id"]: (float(row["official_price_lbp"]), row.get("brand_name") or "")
                     for row in csv.DictReader(handle)
                     if row.get("medicine_id") and (row.get("official_price_lbp") or "").replace(".", "", 1).isdigit()
                 }
@@ -91,12 +93,17 @@ def price_problems(old_path, new_path):
             return {}
 
     old, new = prices(old_path), prices(new_path)
-    common = [code for code in new if code in old and old[code] > 0 and new[code] > 0]
+    common = [code for code in new if code in old and old[code][0] > 0 and new[code][0] > 0]
     if len(common) < 500:
         return []
-    jumps = sum(1 for code in common if not (1 / 3 <= new[code] / old[code] <= 3))
-    if jumps / len(common) > 0.15:
-        return [f"{jumps} of {len(common)} prices changed more than threefold "
+    jumps = [code for code in common if not (1 / 3 <= new[code][0] / old[code][0] <= 3)]
+    if len(jumps) / len(common) > 0.15:
+        examples = ", ".join(
+            f"{code} {old[code][1]} {int(old[code][0]):,} -> "
+            + (f"{new[code][1]} " if new[code][1] != old[code][1] else "")
+            + f"{int(new[code][0]):,}"
+            for code in jumps[:5])
+        return [f"{len(jumps)} of {len(common)} prices changed more than threefold, e.g. {examples} "
                 "(if MOPH really repriced, rerun with --allow-price-jumps)"]
     return []
 

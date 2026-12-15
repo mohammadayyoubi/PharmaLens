@@ -11,7 +11,9 @@ The table has no MOPH code, registration number, pack, manufacturer, agent or
 country (only the drug's details window has those, loaded by a script whose
 address is not known yet). So each drug is matched to the previous list
 (--previous, the committed CSV by default):
-  1. by the page's own drug id (the lndi_id column, once a list has it),
+  1. by the page's own drug id (the lndi_id column, once a list has it), when
+     that id still names the same drug (MOPH renumbers the ids when it
+     reloads its table; then this step is skipped),
   2. by name and price, then name and dosage, then name alone when the drugs
      of that name pair up one to one (packs keep their price order),
 and keeps that row's MOPH code and those columns. A drug that matches nothing
@@ -52,6 +54,10 @@ USER_AGENT = "Mozilla/5.0 (PharmaLens dataset builder)"
 # Columns the page does not have, kept from the previous list's row for the
 # same drug.
 KEPT_COLUMNS = ("registration_number", "pack", "company", "agent", "country")
+# More ids than this naming another drug than before means MOPH renumbered its
+# drug index (see match_previous); a few are a renamed drug.
+RENUMBERED_MIN = 10
+RENUMBERED_SHARE = 0.02
 # More pages than this means the paging links were misread.
 MAX_LNDI_PAGES = 2000
 
@@ -321,15 +327,35 @@ def match_previous(drugs, previous):
         matched[i] = row
         used.add(id(row))
 
-    by_lndi = {r["lndi_id"]: r for r in previous if r.get("lndi_id")}
-    for i, drug in enumerate(drugs):
-        old = by_lndi.get(drug["lndi_id"]) if drug["lndi_id"] else None
-        if old is not None and id(old) not in used:
-            link(i, old)
-
     def same_ingredients(drug, old):
         old_key = old_ingredient_key(old)
         return not old_key or old_key == ingredient_key(drug["ingredients"])
+
+    # The page's drug id is its place in the table (ATC, then name), not a
+    # fixed id: when MOPH reloads the table, a drug added in the middle moves
+    # every drug after it to another number (2026-12-14: 24 new drugs, and a
+    # third of the list took another drug's code and price). So an id is only
+    # trusted for the drug it named before (same name and ingredients; the
+    # price may change). When many ids name another drug, MOPH renumbered the
+    # table and no id is trusted this run: two packs of one brand can swap
+    # numbers and still look alike.
+    by_lndi = {r["lndi_id"]: r for r in previous if r.get("lndi_id")}
+    by_id, moved = [], 0
+    for i, drug in enumerate(drugs):
+        old = by_lndi.get(drug["lndi_id"]) if drug["lndi_id"] else None
+        if old is None:
+            continue
+        if norm(drug["name"]) == norm(old.get("brand_name")) and same_ingredients(drug, old):
+            by_id.append((i, old))
+        else:
+            moved += 1
+    if moved > max(RENUMBERED_MIN, RENUMBERED_SHARE * (len(by_id) + moved)):
+        print(f"::warning::{moved} of {len(by_id) + moved} MOPH drug ids now name another drug: MOPH renumbered "
+              "its drug index, so drugs were matched by name and price instead of by id.", file=sys.stderr)
+        by_id = []
+    for i, old in by_id:
+        if id(old) not in used:
+            link(i, old)
 
     keys = (
         (lambda d: (norm(d["name"]), d["price"]), lambda r: (norm(r["brand_name"]), price_of(r["official_price_lbp"]))),
