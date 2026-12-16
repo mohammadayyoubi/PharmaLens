@@ -365,10 +365,16 @@ def build_rows(sheet, drugs, previous, today):
         by_dosage.setdefault((brand, norm(drug["dosage"])), []).append(drug)
         by_brand.setdefault(brand, []).append(drug)
 
-    def pick(candidates):
-        """The drug when every candidate has the same ingredients."""
+    def pick(candidates, record):
+        """The drug when every candidate has the same ingredients. Of several
+        (a brand's cream and ointment at one price), the one with the sheet's
+        form and strength."""
         if not candidates or len({ingredient_key(c["ingredients"]) for c in candidates}) != 1:
             return None
+        for column, field in (("Form", "form"), ("Strength", "dosage")):
+            wanted = norm(record.get(column))
+            narrowed = [c for c in candidates if wanted and norm(c[field]) == wanted]
+            candidates = narrowed or candidates
         return candidates[0]
 
     rows, seen = [], set()
@@ -384,11 +390,11 @@ def build_rows(sheet, drugs, previous, today):
         if price:
             candidates = by_price.get((key, price)) or (by_price.get((key, price - 1), [])
                                                         + by_price.get((key, price + 1), []))
-            match = pick(candidates)
+            match = pick(candidates, record)
         if match is None:
-            match = pick(by_dosage.get((key, norm(record.get("Strength"))), []))
+            match = pick(by_dosage.get((key, norm(record.get("Strength"))), []), record)
         if match is None:
-            match = pick(by_brand.get(key, []))
+            match = pick(by_brand.get(key, []), record)
 
         row = {
             "medicine_id": code,
@@ -416,9 +422,8 @@ def build_rows(sheet, drugs, previous, today):
                 "brand_generic": match["brand_generic"],
                 "lndi_id": match["lndi_id"],
             })
-            # The index names forms one way ("Injectable solution"); the sheet
-            # rarely fills its Form column and words it freely.
-            row["form"] = match["form"] or row["form"]
+            # The sheet's own form first; the index's where the sheet has none.
+            row["form"] = row["form"] or match["form"]
             row["strength"] = row["strength"] or match["dosage"]
             counts["index"] += 1
         elif old is not None and norm(old.get("brand_name")) == key and old.get("active_ingredients"):
@@ -431,8 +436,7 @@ def build_rows(sheet, drugs, previous, today):
                 row[column] = ""
             counts["without"] += 1
         if old is not None and norm(old.get("brand_name")) == key:
-            if match is None:
-                row["form"] = old.get("form", "") or row["form"]
+            row["form"] = row["form"] or old.get("form", "")
             row["strength"] = row["strength"] or old.get("strength", "")
         if price is None:
             counts["unpriced"] += 1

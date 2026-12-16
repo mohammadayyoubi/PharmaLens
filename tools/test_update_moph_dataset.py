@@ -292,6 +292,14 @@ class BuildRowsTest(unittest.TestCase):
                              (first[code]["official_price_lbp"], first[code]["pack"]))
         self.assertEqual(second["7310"]["active_ingredients"], "Sevelamer HCl")
 
+    def test_the_sheet_s_form_picks_between_packs_at_one_price(self):
+        # 2026-12-14 sheet: BETNOVATE ointment and cream cost the same.
+        sheet = [dict(sheet_row("612", "BETNOVATE", 279519, "0.1% w/w", "30g"), Form="Ointment")]
+        drugs = [drug("1", "BETNOVATE", "0.1% w/w", 279519, "Betamethasone (valerate)", form="Cream"),
+                 drug("2", "BETNOVATE", "0.1% w/w", 279519, "Betamethasone (valerate)", form="Ointment")]
+        rows, _ = self.build(sheet, drugs)
+        self.assertEqual((rows["612"]["form"], rows["612"]["lndi_id"]), ("Ointment", "2"))
+
     def test_a_brand_with_two_different_drugs_is_not_guessed(self):
         rows, counts = self.build([sheet_row("9", "ADOL", 120000, "1mg")],
                                   [drug("1", "ADOL", "500mg", 100000, "Paracetamol - 500mg"),
