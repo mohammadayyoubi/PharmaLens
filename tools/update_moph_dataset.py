@@ -1,22 +1,32 @@
-"""Reads the MOPH drug index page and republishes the app's medicine list
-when anything on it changed.
+"""Finds MOPH's newest Drugs Public Price List sheet, rebuilds the app's
+medicine list from it and republishes the list when anything changed.
 
 Run by .github/workflows/update-moph-prices.yml every 6 hours; it can also be
 run by hand:
 
+  pip install xlrd openpyxl
   python tools/update_moph_dataset.py                       # rebuild and publish if the list changed
+  python tools/update_moph_dataset.py --xls sheet.xls       # use a sheet you downloaded yourself
   python tools/update_moph_dataset.py --allow-price-jumps   # accept a large repricing
 
-Since December 2026 MOPH publishes medicines, prices and ingredients on one
-page (see tools/build_medicine_dataset.py) instead of the "Drugs Public Price
-List" spreadsheet. Every run reads the whole page, builds the list and
-compares it with the committed one. If nothing changed, nothing is written.
+Sources (checked 2026-12-16): MOPH publishes the price sheets on its
+"مؤشر أسعار الأدوية 2026" page (PRICE_LIST_URLS), newest first, e.g.
+"لائحة أسعار مبيع الأدوية من العموم معّدلة بتاريخ 14/12/2026" ->
+webmarketed20261203-14-12-2026.xls. The sheet is the list: MOPH code, pack,
+companies and price. The drug index page adds ingredients and ATC codes (see
+tools/build_medicine_dataset.py). Both showed the same prices on 2026-12-14.
+
+The newest sheet is the "marketed" one (never "non marketed" or "primary")
+with the latest date in its address; its file name carries the list date and
+the day it was amended (webmarketed20261203-14-12-2026 -> 3 and 14 Dec).
+A sheet whose address has no date is dated by the server's Last-Modified.
+If MOPH starts a new page for a new year, the run fails saying no sheet was
+found; put the new page's address first in PRICE_LIST_URLS.
 
 Writes, next to the CSV, lebanon_medicine_prices.json: a small manifest the app
 downloads first to find out whether the CSV changed. The CSV is only replaced
-when the new build passes sanity checks, so a broken page can never reach
-users. If the page cannot be read completely, the run fails (GitHub emails
-the maintainer) and the list stays as it was.
+when the new build passes sanity checks, so a broken sheet can never reach
+users; a failed run leaves the list as it was (GitHub emails the maintainer).
 
 Every rebuild reports what changed against the committed list: medicines that
 are new, removed, repriced, or whose details (ingredients, ATC, form, ...)
@@ -31,17 +41,136 @@ new `version`, which is all that installed apps compare
 import argparse
 import csv
 import datetime
+import email.utils
 import hashlib
+import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
+import urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import build_medicine_dataset as builder  # noqa: E402
+
+# The page that lists the price sheets, tried in order. The first is the
+# address MOPH's menu used in December 2026.
+PRICE_LIST_URLS = (
+    "https://moph.gov.lb/view/1243/"
+    "%D9%85%D9%88%D8%B4%D8%B1-%D8%A7%D8%B3%D8%B9%D8%A7%D8%B1-%D8%A7%D9%84%D8%A7%D8%AF%D9%88%D9%8A%D9%87-2026",
+    "https://www.moph.gov.lb/Pages/1236/1243/"
+    "%D9%85%D9%88%D8%B4%D8%B1-%D8%A7%D8%B3%D8%B9%D8%A7%D8%B1-%D8%A7%D9%84%D8%A7%D8%AF%D9%88%D9%8A%D9%87-2026",
+)
+PRICE_LIST_URL = PRICE_LIST_URLS[0]
+
+# Every spreadsheet link on the page, with its text.
+SPREADSHEET_LINK = re.compile(
+    r'<a\b[^>]*?\bhref="(?P<href>[^"]+?\.xlsx?(?:\?[^"]*)?)"[^>]*>(?P<text>.*?)</a>', re.I | re.S)
+# Dates in a file's address, in the orders MOPH has used or plausibly could.
+PATH_DATES = (
+    re.compile(r"(?<!\d)(?P<y>20\d{2})(?P<m>\d{2})(?P<d>\d{2})(?!\d)"),                  # 20261203
+    re.compile(r"(?<!\d)(?P<y>20\d{2})[-._ ](?P<m>\d{1,2})[-._ ](?P<d>\d{1,2})(?!\d)"),   # 2026-12-14
+    re.compile(r"(?<!\d)(?P<d>\d{1,2})[-._ ](?P<m>\d{1,2})[-._ ](?P<y>20\d{2})(?!\d)"),   # 14-12-2026
+)
+OLDEST_PLAUSIBLE = datetime.date(2015, 1, 1)
+
+
+def http_get(url, timeout=120):
+    request = urllib.request.Request(url, headers={"User-Agent": builder.USER_AGENT})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def http_last_modified(url):
+    """The upload time the server reports for a file, or None."""
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": builder.USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return email.utils.parsedate_to_datetime(response.headers["Last-Modified"]).date()
+    except Exception:  # a failed HEAD only loses a hint
+        return None
+
+
+def path_dates(url, today):
+    path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+    dates = set()
+    for pattern in PATH_DATES:
+        for match in pattern.finditer(path):
+            try:
+                date = datetime.date(int(match["y"]), int(match["m"]), int(match["d"]))
+            except ValueError:
+                continue
+            if OLDEST_PLAUSIBLE <= date <= today + datetime.timedelta(days=1):
+                dates.add(date)
+    return dates
+
+
+def classify(file_name):
+    """marketed (the price list), non_marketed, primary or unknown."""
+    name = file_name.lower()
+    if re.search(r"non[\s_-]*marketed", name):
+        return "non_marketed"
+    if "marketed" in name:
+        return "marketed"
+    if "primary" in name:
+        return "primary"
+    return "unknown"
+
+
+def find_sheet(page, base_url, last_modified=http_last_modified, today=None):
+    """The newest marketed-drugs price sheet linked from the page: {"url",
+    "file", "release" (date)}, or None when the page links none."""
+    today = today or datetime.date.today()
+    sheets, seen = [], set()
+    for order, match in enumerate(SPREADSHEET_LINK.finditer(page)):
+        url = urllib.parse.urljoin(base_url, html.unescape(match["href"]).strip())
+        file_name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+        if url in seen or classify(file_name) != "marketed":
+            continue
+        seen.add(url)
+        dates = path_dates(url, today)
+        release = max(dates) if dates else last_modified(url)
+        if release:
+            sheets.append({"url": url, "file": file_name, "release": release, "order": order})
+    if not sheets:
+        return None
+    # Same date: the one listed first (the page lists the newest first).
+    return min(sheets, key=lambda sheet: (-sheet["release"].toordinal(), sheet["order"]))
+
+
+def latest_sheet():
+    """The newest sheet on the first price list page that links one."""
+    tried = []
+    for url in PRICE_LIST_URLS:
+        try:
+            page = http_get(url).decode("utf-8", errors="replace")
+        except Exception as error:
+            tried.append(f"{url}: {error}")
+            continue
+        sheet = find_sheet(page, url)
+        if sheet:
+            print(f"Newest price sheet: {sheet['file']} ({sheet['release'].isoformat()}) on {url}", file=sys.stderr)
+            return sheet
+        tried.append(f"{url}: no marketed-drugs sheet ({builder.describe_page(page)})")
+    raise SystemExit("No MOPH price sheet found. MOPH may have moved it to a new page (a new year's page?); "
+                     "put that page first in PRICE_LIST_URLS in tools/update_moph_dataset.py. Tried: "
+                     + " | ".join(tried))
+
+
+def download_sheet(sheet, folder):
+    data = http_get(sheet["url"], timeout=300)
+    if not data.startswith((b"PK", b"\xd0\xcf\x11\xe0")):
+        raise SystemExit(f"{sheet['url']} is not an Excel file ({len(data)} bytes, starts {data[:40]!r}); "
+                         "MOPH returned an error page. The list was not changed.")
+    path = os.path.join(folder, re.sub(r"[^\w.-]", "_", sheet["file"]))
+    with open(path, "wb") as handle:
+        handle.write(data)
+    return path
 
 CSV_PATH = os.path.join(ROOT, "assets", "medicines", "lebanon_medicine_prices.csv")
 MANIFEST_PATH = os.path.join(ROOT, "assets", "medicines", "lebanon_medicine_prices.json")
@@ -232,16 +361,23 @@ def main():
     parser.add_argument("--allow-price-jumps", action="store_true",
                         help="accept a list where many prices changed more than threefold")
     parser.add_argument("--delay", type=float, default=1.0, help="seconds between page requests")
+    parser.add_argument("--xls", help="build from this price sheet instead of downloading the newest one")
     args = parser.parse_args()
 
     current = read_manifest()
     work = tempfile.mkdtemp(prefix="moph_")
     try:
+        if args.xls:
+            sheet = {"file": os.path.basename(args.xls), "url": "", "release": None}
+            sheet_path = args.xls
+        else:
+            sheet = latest_sheet()
+            sheet_path = download_sheet(sheet, work)
         new_csv = os.path.join(work, "lebanon_medicine_prices.csv")
         # A fresh page cache on every run.
         subprocess.run(
             [sys.executable, os.path.join(ROOT, "tools", "build_medicine_dataset.py"),
-             "--cache-dir", os.path.join(work, "lndi"), "--delay", str(args.delay),
+             "--xls", sheet_path, "--cache-dir", os.path.join(work, "lndi"), "--delay", str(args.delay),
              "--output", new_csv, "--previous", CSV_PATH],
             check=True,
         )
@@ -279,14 +415,16 @@ def main():
     today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     published = max(today, current.get("published", ""))
     manifest = {
-        "version": f"{published}_moph-index_{csv_sha256[:8]}",
+        "version": f"{published}_{os.path.splitext(sheet['file'])[0]}_{csv_sha256[:8]}",
         "list_date": list_date or published,
         "published": published,
         "rows": rows,
         "with_ingredients": with_ingredients,
         "sha256": csv_sha256,
         "generated_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat(),
-        "source_url": builder.LNDI_VIEW_URL,
+        "source_file": sheet["file"],
+        "source_url": sheet["url"] or PRICE_LIST_URL,
+        "ingredients_url": builder.LNDI_VIEW_URL,
     }
     write_manifest(manifest)
 
