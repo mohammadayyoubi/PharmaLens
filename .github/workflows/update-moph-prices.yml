@@ -1,7 +1,8 @@
 # Keeps the MOPH medicine list current without manual downloads.
 #
-# Every 6 hours: read the MOPH drug index page (medicines, prices and
-# ingredients; ~375 pages of 16), rebuild
+# Every 6 hours: download the newest Drugs Public Price List sheet from MOPH's
+# "مؤشر أسعار الأدوية 2026" page (codes, packs, prices), add ingredients and ATC
+# codes from the MOPH drug index page (~377 pages of 16), rebuild
 # assets/medicines/lebanon_medicine_prices.csv (+ .json manifest) and commit it
 # if any medicine was added, removed, repriced or changed. Installed apps
 # download the published copy when they are online (see MophMedicineService),
@@ -10,10 +11,13 @@
 #
 # Run it by hand from the Actions tab ("Run workflow"); tick "allow price
 # jumps" when MOPH really repriced most medicines at once (the run refuses
-# such a list otherwise, in case the page was misread).
+# such a list otherwise, in case the sheet was misread).
 #
-# A failed run means the list was not changed: the MOPH page could not be
-# read completely, or the new list failed a sanity check. Its log says why.
+# A failed run means the list was not changed: no price sheet was found (MOPH
+# may have started a new page for a new year; see PRICE_LIST_URLS in
+# tools/update_moph_dataset.py), the sheet could not be downloaded, or the new
+# list failed a sanity check. Its log says why. If only the drug index can't be
+# read, the run still publishes the sheet's prices and logs a warning.
 # GitHub emails failed scheduled runs to whoever last edited this file.
 
 name: Update MOPH medicine prices
@@ -45,6 +49,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - name: Install the sheet readers
+        run: pip install xlrd==2.0.2 openpyxl==3.1.5
 
       - name: Test the list builder
         run: python tools/test_update_moph_dataset.py
